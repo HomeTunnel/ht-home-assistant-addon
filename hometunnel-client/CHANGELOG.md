@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.6 — Home Assistant 2026.12 compatibility
+
+- Default to userspace WireGuard so remote access works when Home Assistant Supervisor 2026.12 drops `NET_RAW` from apps.
+
 ## 2.1.5 — Homeview monitoring selections
 
 - Show and enforce up to five Home Assistant devices and three local TCP services. Checks from the same device use one device slot.
