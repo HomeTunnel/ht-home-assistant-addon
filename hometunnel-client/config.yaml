@@ -1,7 +1,7 @@
 name: HomeTunnel Client
 slug: hometunnel_client
 description: Secure remote access to Home Assistant through your HomeTunnel account — private encrypted tunnel, no port forwarding.
-version: "2.1.5"
+version: "2.1.6"
 url: https://github.com/HomeTunnel/ht-home-assistant-addon
 image: ghcr.io/hometunnel/{arch}-addon-hometunnel_client
 arch:
@@ -10,6 +10,8 @@ arch:
 startup: application
 boot: auto
 init: false
+environment:
+  NB_WG_KERNEL_DISABLED: "true"
 ingress: true
 ingress_port: 8099
 devices:
