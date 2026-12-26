@@ -24,6 +24,41 @@ the portal. A portal pause or deletion takes precedence over local consent.
   address and port for each service. The check shows whether the port accepted
   a connection. The portal's 50-check policy still applies to the full selection.
 
+### Home health
+
+Keep at least one API, entity or TCP check. Under **Home health**, choose whether
+to share backup and OS status and whether to report failed devices. Both boxes
+start checked. Existing users must select **Review sharing** and confirm before
+any new data leaves the add-on. Clearing the failed-device box stops the
+all-device scan after confirmation. Selected checks continue independently.
+
+Open the device name list in the preview. Only failing devices are reported,
+including those outside the five selected slots. A selected device uses a
+shared check label. Other devices use the reviewed Home Assistant name.
+New devices, changed names and filtered labels use a pairing-specific code.
+Review again to match codes and approve new names. Only the local administrator
+sees the full list. A missing or unknown state, an old reading, a closed door
+or an ordinary switch being off cannot by itself trigger a failure. A device
+qualifies when its connectivity sensor is off, its problem sensor is on or all
+its usable state readings are unavailable. Disabled entries, services, restored
+placeholders and button, event and update states are excluded.
+
+The add-on reads [Supervisor OS information](https://contributors.home-assistant.io/apps/supervisor-api/host/#get-osinfo)
+and the built-in [Backup sensors](https://github.com/home-assistant/core/blob/dev/homeassistant/components/backup/sensor.py)
+and [backup event](https://github.com/home-assistant/core/blob/dev/homeassistant/components/backup/event.py).
+It uses the latest automatic success and attempt times and the most recent
+creation event available in Core. The job time is the latest available signal,
+which can be a completion or failure time. Older manual jobs may no longer be
+visible. A newer attempt alone does not establish a failure. Missing or disabled
+backup entities can leave status unknown. No backup files or failure messages
+are read from storage or sent to HomeTunnel.
+
+Home health requires a [compatible V2 portal](HOMEVIEW-HEALTH.md).
+Older portals keep receiving the usual selected checks. The add-on requests
+no additional Supervisor permissions.
+
+### Reviewing labels
+
 New entity checks suggest the Home Assistant device name as the shared label.
 Select **Customize shared label** to edit it. Clearing that checkbox restores
 the suggestion. If the name is missing, exceeds 64 characters, or fails the
@@ -164,7 +199,10 @@ PYTHON="$(command -v python)" NODE_PATH="$browser_tools/node_modules" node --tes
 | Contact, light and switch | Closed and Off remain valid current values and only selected signals appear in Overview |
 | Rename and replacement at the same entity address | Rename follows the same registry ID, replacement requires fresh approval |
 | HA API toggle off with entity monitoring | No standalone reachability probe, entity reads supply optional Core evidence |
-| HA API toggle off with TCP only | Local TCP checks continue without reading Core |
+| HA API and home health off with TCP only | Local TCP checks continue without reading Core |
+| Home health on with a compatible portal | Check job success, failure and recovery, OS update and staged reboot against Home Assistant |
+| Unselected test device goes offline | One reviewed name or code in the failure list, no new monitor, no failures after recovery |
+| Failed device reporting off | Selected checks continue and the portal clears the separate failure list |
 | Owner grant, local consent, pause and deletion | Only the approved grant activates monitoring, paused or deleted homes refuse queued retries |
 | NetBird daemon stopped and portal HTTPS available | Homeview continues reporting while tunnel status separately degrades |
 | Core restart, then Core recovery | HA API becomes unavailable, dependent entity probes pause, and the portal clears incidents after fresh evidence |

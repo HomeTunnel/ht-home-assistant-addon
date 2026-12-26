@@ -1,0 +1,214 @@
+"""Home health never expands the selected monitor manifest or legacy consent."""
+from dataclasses import replace
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from test_homeview import FakePortal, IDENTITY, MONITORS, pairing, state
+from test_homeview_v2 import fixture
+from homeview import HomeviewRuntime, Reporter, encode_report
+from homeview_catalog import CatalogError, DEVICE_REGISTRY, ENTITY_REGISTRY
+from homeview_checks import Collector, RequestFailure, observation
+from homeview_config import HealthSharing, POLICY, Selection, Settings
+from homeview_health import (
+    backup_summary, collect_health, failure_summary, index_states, os_summary, preview_labels,
+)
+
+DEVICES = [{"id": f"local-{n}", "name": f"Sensor {n}"} for n in range(12)]
+DEVICES[8]["disabled_by"] = "user"
+DEVICES[9]["entry_type"] = "service"
+DEVICES[10]["name_by_user"] = "192.168.1.1"
+DEVICES[11]["name"] = IDENTITY.token
+REGISTRY = [{"id": f"registry-{n}", "device_id": d["id"], "entity_id": f"binary_sensor.example_{n}"}
+            for n, d in enumerate(DEVICES)]
+REGISTRY[7]["disabled_by"] = "user"
+STATES = [state(row["entity_id"], "unavailable") for row in REGISTRY]
+STATES[0] = state(REGISTRY[0]["entity_id"], "off", "connectivity")
+STATES[1] = state(REGISTRY[1]["entity_id"], "on", "problem")
+STATES[2] = state(REGISTRY[2]["entity_id"], "off", "door")
+STATES[3]["state"] = "unknown"
+SUCCESS = "2025-10-01T01:00:00.000Z"
+ATTEMPT = "2025-10-02T01:00:00.000Z"
+EVENT = "2025-10-02T01:01:00.000Z"
+BACKUPS = [
+    {"platform": "backup", "unique_id": "last_successful_automatic_backup", "entity_id": "sensor.renamed"},
+    {"platform": "backup", "unique_id": "last_attempted_automatic_backup", "entity_id": "sensor.attempt"},
+    {"platform": "backup", "unique_id": "automatic_backup_event", "entity_id": "event.renamed"},
+]
+BACKUP_STATES = [state("sensor.renamed", SUCCESS), state("sensor.attempt", ATTEMPT),
+                 state("event.renamed", EVENT, attributes={"event_type": "failed", "failed_reason": "private error"})]
+
+
+def selection(system=True, failures=True):
+    approvals, _ = preview_labels(IDENTITY, DEVICES, ())
+    return Selection(IDENTITY.scope, "revision", True, False, MONITORS[:1],
+                     health=HealthSharing(system, failures, approvals if failures else ()))
+
+
+class HealthTests(unittest.TestCase):
+    def test_backup_explicit_failure_older_success_and_ambiguous_attempt(self):
+        signals = {row["unique_id"]: value for row, value in zip(BACKUPS, BACKUP_STATES)}
+        self.assertEqual(backup_summary(signals), {"lastSuccessfulAt": SUCCESS, "lastJobAt": EVENT, "status": "failed"})
+        self.assertEqual(backup_summary(dict(signals, backup_manager_state={"state": "create_backup"}))["status"],
+                         "in_progress")
+        completed = dict(signals, automatic_backup_event={"state": EVENT, "attributes": {"event_type": "completed"}})
+        self.assertEqual(backup_summary(completed)["lastSuccessfulAt"], EVENT)
+        for value in ("unavailable", SUCCESS, "2099-01-01T00:00:00Z", "invalid"):
+            older = dict(signals, automatic_backup_event={"state": value, "attributes": {"event_type": "failed"}})
+            self.assertEqual(backup_summary(older), {"lastSuccessfulAt": SUCCESS, "lastJobAt": ATTEMPT, "status": "unknown"})
+
+    def test_os_versions_include_staged_reboot_and_unknown(self):
+        base = {"version": "16.3", "version_latest": "16.4", "update_available": True, "data_disk": "private"}
+        self.assertEqual(os_summary(base), {"version": "16.3", "latestVersion": "16.4",
+                                            "pendingVersion": None, "status": "pending_update"})
+        staged = os_summary(dict(base, update_available=False, version_pending="16.4"))
+        self.assertEqual((staged["status"], staged["pendingVersion"]), ("pending_update", "16.4"))
+        self.assertEqual(os_summary({"version": "16.4", "update_available": False})["status"], "up_to_date")
+        for value in (None, False, "16.4/private", "secret", "16.4"):
+            summary = os_summary({"version": value})
+            self.assertEqual(summary["status"], "unknown")
+            if value != "16.4":
+                self.assertIsNone(summary["version"])
+
+    def test_all_devices_deduplicated_no_private_or_unapproved_names(self):
+        devices = [*DEVICES, {"id": "new", "name": "Never reviewed"}]
+        devices[4] = dict(DEVICES[4], name="Changed privately")
+        extra = [{"id": "other", "device_id": "local-0", "entity_id": "sensor.other"},
+                 {"id": "mixed", "device_id": "local-6", "entity_id": "switch.mixed"},
+                 {"id": "added", "device_id": "new", "entity_id": "switch.added"}]
+        states = index_states([*STATES, state("sensor.other", "unavailable"), state("switch.mixed", "on"),
+                               state("switch.added", "unavailable")])
+        actual = failure_summary(IDENTITY, selection(), devices, REGISTRY + extra, states)
+        self.assertEqual(actual["total"], 7)
+        self.assertEqual({row["label"]: row["reason"] for row in actual["items"] if "label" in row},
+                         {"Sensor 0": "disconnected", "Sensor 1": "problem", "Sensor 5": "unavailable"})
+        self.assertEqual(len({row["id"] for row in actual["items"]}), 7)
+        for secret in ("private", "Never reviewed", "local-", "registry-", "binary_sensor.", "192.168.", IDENTITY.token):
+            self.assertNotIn(secret, str(actual))
+        other = failure_summary(replace(IDENTITY, binding="another"), selection(), devices, REGISTRY + extra, states)
+        self.assertTrue(all("label" not in item for item in other["items"]))
+        self.assertTrue({i["id"] for i in actual["items"]}.isdisjoint(i["id"] for i in other["items"]))
+
+    def test_unknown_only_is_not_recovery_but_explicit_connectivity_is(self):
+        for value, expected, count in (("unknown", "unknown", None), ("off", "complete", 1), ("on", "complete", 0)):
+            states = index_states([state(REGISTRY[0]["entity_id"], value, "connectivity")])
+            data = failure_summary(IDENTITY, selection(), DEVICES[:1], REGISTRY[:1], states)
+            self.assertEqual((data["status"], data["total"]), (expected, count))
+
+    def test_report_truncation_respects_encoded_bytes_and_preserves_total(self):
+        items = [{"id": f"{i:032x}", "label": "🔋" * 64, "reason": "unavailable"} for i in range(500)]
+        failures = {"status": "complete", "total": len(items), "items": items}
+        body = encode_report({"observations": [{"result": "responding"}], "homeHealth": {"failedDevices": failures}})
+        self.assertLessEqual(len(body), POLICY["maxBodyBytes"])
+        actual = json.loads(body)["homeHealth"]["failedDevices"]
+        self.assertEqual((actual["status"], actual["total"]), ("truncated", 500))
+        self.assertTrue(0 < len(actual["items"]) < 500)
+
+
+class HealthRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_review_default_on_confirm_and_persist_opt_out(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "settings"
+            runtime = HomeviewRuntime(path, pairing)
+            runtime.catalog.fetch = AsyncMock(return_value=(DEVICES,))
+            view = runtime.view()
+            self.assertTrue(view["reportFailedDevices"])
+            self.assertIsNone(runtime.settings.get(IDENTITY).health)
+            body = {"revision": view["revision"], "monitors": [{"kind": "ha_api", "label": "Core"}],
+                    "shareSystemHealth": True, "reportFailedDevices": True}
+            for bad in (None, 1, "false"):
+                with self.assertRaises(ValueError):
+                    await runtime.preview("admin", dict(body, reportFailedDevices=bad))
+            review = await runtime.preview("admin", body)
+            self.assertIn("Sensor 0", str(review["deviceLabels"]))
+            self.assertNotIn(IDENTITY.token, str(review))
+            self.assertNotIn("192.168.", str(review))
+            self.assertIsNone(runtime.settings.get(IDENTITY).health)
+            runtime.confirm("admin", review["preview"])
+            saved = Settings(path).get(IDENTITY)
+            self.assertTrue(saved.health.failures)
+            self.assertNotIn("Sensor 0", path.read_text())
+            review = await runtime.preview("admin", dict(body, revision=saved.revision, reportFailedDevices=False))
+            runtime.confirm("admin", review["preview"])
+            runtime.catalog.fetch.assert_awaited_once_with((DEVICE_REGISTRY,))
+            self.assertNotEqual(runtime.view()["revision"], saved.revision)
+            runtime.apply({"enabled": False})
+            self.assertFalse(HomeviewRuntime(path, pairing).view()["reportFailedDevices"])
+
+    async def test_off_skips_device_scan_and_uses_only_backup_entities(self):
+        collector = Collector(None, lambda: "local-token")
+        async def reply(client, method, url, headers):
+            self.assertEqual(headers, {"Authorization": "Bearer local-token"})
+            if url == "http://supervisor/os/info":
+                return {"result": "ok", "data": {"version": "16.3", "update_available": False}}
+            return next(row for row in BACKUP_STATES if url == "http://supervisor/core/api/states/" + row["entity_id"])
+        with patch("homeview_health.core_lists", AsyncMock(return_value=([*REGISTRY, *BACKUPS],))) as core, \
+                patch("homeview_health.request_json", AsyncMock(side_effect=reply)) as read:
+            result = await collect_health(collector, IDENTITY, selection(failures=False), lambda: True)
+            self.assertEqual(result["backup"]["status"], "failed")
+            self.assertEqual(result["haos"]["status"], "up_to_date")
+            self.assertIsNone(result["failedDevices"])
+            await collect_health(collector, IDENTITY, selection(False, False), lambda: True)
+            core.assert_awaited_once_with((ENTITY_REGISTRY,), "local-token")
+            self.assertEqual(read.await_count, 4)
+
+    async def test_large_state_inventory_still_allows_backup_check(self):
+        async def reply(client, method, url, headers):
+            if url.endswith("/os/info"):
+                raise RequestFailure(503)
+            return next(row for row in BACKUP_STATES if url.endswith(row["entity_id"]))
+
+        fetch = AsyncMock(side_effect=[CatalogError("inventory_too_large"), (BACKUPS,)])
+        with patch("homeview_health.core_lists", fetch), patch("homeview_health.request_json", reply):
+            result = await collect_health(Collector(None, lambda: "token"), IDENTITY, selection(), lambda: True)
+            self.assertEqual(result["backup"]["status"], "failed")
+            self.assertEqual(result["failedDevices"]["status"], "unknown")
+            self.assertEqual(result["haos"]["status"], "unknown")
+
+    async def test_source_outage_never_reports_recovery(self):
+        with patch("homeview_health.core_lists", AsyncMock(side_effect=CatalogError("core_unavailable"))), \
+                patch("homeview_health.request_json", AsyncMock(side_effect=RequestFailure(403))):
+            result = await collect_health(Collector(None, lambda: "token"), IDENTITY, selection(), lambda: True)
+            self.assertTrue(all(v["status"] == "unknown" for v in result.values()))
+            self.assertIsNone(result["failedDevices"]["total"])
+
+    async def test_capability_consent_payload_retry_and_downgrade(self):
+        for capability, sharing, expected in ((None, True, False), (True, True, False), (1, False, False), (1, True, True)):
+            with self.subTest(capability=capability, sharing=sharing):
+                saved = selection()
+                if not sharing:
+                    saved = replace(saved, health=None)
+                portal = FakePortal()
+                portal.value = fixture("config") | {"homeHealthVersion": capability, "session": None, "manifestRevision": 0}
+                now = [0]
+                reporter = Reporter(lambda: now[0], jitter=lambda: 0)
+                collector = Collector(None, lambda: "token")
+                collector.collect_v2 = AsyncMock(return_value=([observation(MONITORS[0], "responding")], None))
+                async def step():
+                    await reporter.step(saved, IDENTITY, portal, collector, lambda: True, lambda: None)
+                with patch("homeview_health.core_lists", AsyncMock(return_value=(
+                        DEVICES, REGISTRY + BACKUPS, STATES + BACKUP_STATES))) as core, \
+                        patch("homeview_health.request_json", AsyncMock(side_effect=RequestFailure())):
+                    portal.lose_report_ack = True
+                    await step()
+                    body = json.loads(portal.reports[-1])
+                    self.assertEqual("homeHealth" in body, expected)
+                    self.assertEqual(core.await_count, int(expected))
+                    self.assertEqual(len(json.loads(portal.manifests[0])["monitors"]), 1)
+                    if expected:
+                        self.assertEqual(body["homeHealth"]["backup"]["status"], "failed")
+                        self.assertGreater(body["homeHealth"]["failedDevices"]["total"], 5)
+                        for secret in ("PRIVATE_ATTR", "private error", "registry-", "local-", "sensor.", IDENTITY.token):
+                            self.assertNotIn(secret, str(body))
+                    now[0] = 3
+                    await step()
+                    self.assertEqual(portal.reports[0], portal.reports[1])
+                    self.assertEqual(core.await_count, int(expected))
+                    portal.lose_report_ack = False
+                    portal.value.pop("homeHealthVersion")
+                    now[0] = 61
+                    await step()
+                    self.assertNotIn("homeHealth", json.loads(portal.reports[-1]))
+                    self.assertEqual(core.await_count, int(expected))

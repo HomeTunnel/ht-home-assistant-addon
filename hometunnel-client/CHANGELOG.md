@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.0 — Homeview home health
+
+- Share backup times and job status, Home Assistant OS version and update status with a compatible portal.
+- Report failed or unresponsive devices outside the five selected device slots. The checkbox starts checked. Review the device names before confirming.
+- Existing installations keep their previous sharing scope until an administrator reviews and saves the new settings.
+
 ## 2.1.6 — Home Assistant 2026.12 compatibility
 
 - Default to userspace WireGuard so remote access works when Home Assistant Supervisor 2026.12 drops `NET_RAW` from apps.

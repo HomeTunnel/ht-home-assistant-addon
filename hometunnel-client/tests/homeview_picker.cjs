@@ -275,3 +275,26 @@ pickerTest("reactivating an inactive entity follows the device cap immediately",
     await expect(original.getByRole("alert")).toHaveCount(0);
     await expect(count).toHaveText("5 of 5 devices selected");
 });
+
+pickerTest("home health defaults on, previews only safe names and remembers an opt-out",
+  async ({ id, button, review, reopen }) => {
+    await expect(id("failures")).toBeChecked();
+    await expect(id("system")).toBeChecked();
+    await expect(id("device-count")).toHaveText("0 of 5 devices selected");
+    await review.click();
+    await expect(id("preview")).toBeVisible();
+    await id("shared").locator("summary").click();
+    await expect(id("shared")).toContainText("Entry sensor");
+    await expect(id("shared")).toContainText("Code only");
+    await expect(id("shared")).not.toContainText("router.local");
+    await id("failures").uncheck();
+    await expect(id("preview")).toBeHidden();
+    await review.click();
+    await expect(id("shared")).toContainText("Last successful backup");
+    await expect(id("shared")).not.toContainText("Entry sensor");
+    await id("apply").click();
+    await expect(button("Stop sharing")).toBeVisible();
+    await reopen();
+    await expect(id("failures")).not.toBeChecked();
+    await expect(id("system")).toBeChecked();
+});

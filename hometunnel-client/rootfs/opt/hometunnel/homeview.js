@@ -216,6 +216,14 @@ document.addEventListener("DOMContentLoaded", () => {
   function displayStatus(state) {
     $("status").textContent = state.paired ? statuses[state.status] || statuses.waiting_portal
       : "Pair this add-on with HomeTunnel to set up Homeview.";
+    const healthHelp = [];
+    if (state.enabled && !state.homeHealthReviewed) {
+      healthHelp.push("Review and save to start sharing home health.");
+    }
+    if (state.paired && !state.homeHealthSupported) {
+      healthHelp.push("Home health reports will start when the portal confirms support.");
+    }
+    $("health-help").textContent = healthHelp.join(" ");
     $("portal-help").textContent = state.activationAvailable ? "The portal owner has authorized activation from this add-on."
       : state.protocol === 1 ? "This portal uses Homeview V1. Keep the Home Assistant API check enabled. Contact, light and switch values require V2."
       : "If monitoring is paused or needs approval, enable it for this home in the HomeTunnel portal.";
@@ -234,6 +242,8 @@ document.addEventListener("DOMContentLoaded", () => {
     entityRows.clear();
     const groups = new Map();
     const ha = state.monitors.find((monitor) => monitor.kind === "ha_api");
+    $("system").checked = state.shareSystemHealth ?? true;
+    $("failures").checked = state.reportFailedDevices ?? true;
     $("ha").checked = Boolean(ha);
     $("ha-label").value = ha?.label ?? "Home Assistant";
     updateHa();
@@ -434,15 +444,18 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
     const revision = selected.revision;
+    const shareSystemHealth = $("system").checked;
+    const reportFailedDevices = $("failures").checked;
     const currentForm = JSON.stringify(monitors);
     let formChanged = false;
     const invalidate = (event) => { if (!$("picker").contains(event.target)) formChanged = true; };
     form.addEventListener("input", invalidate);
     const stillCurrent = () => !formChanged && revision === selected?.revision
+      && shareSystemHealth === $("system").checked && reportFailedDevices === $("failures").checked
       && JSON.stringify(readForm().map(({ check }) => check)) === currentForm;
     busy = true;
     try {
-      const result = await call("POST", "/preview", { revision, monitors });
+      const result = await call("POST", "/preview", { revision, monitors, shareSystemHealth, reportFailedDevices });
       if (!stillCurrent()) return;
       preview = result.preview;
       for (const [index, check] of result.monitors.entries()) {
@@ -450,6 +463,27 @@ document.addEventListener("DOMContentLoaded", () => {
         const line = document.createElement("li");
         const threshold = check.kind === "battery_percent" ? " · threshold " + (check.lowThreshold ?? 20) + "%" : "";
         line.textContent = check.label + " · " + kinds[check.kind] + threshold;
+        $("shared").append(line);
+      }
+      if (shareSystemHealth) {
+        const line = document.createElement("li");
+        line.textContent = "Last successful backup, latest job time and status, OS versions and update status.";
+        $("shared").append(line);
+      }
+      if (reportFailedDevices) {
+        const line = document.createElement("li");
+        line.textContent = "Failures across all devices, including unselected ones. New, renamed or private names use a device code until reviewed.";
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = "Review device names and codes (" + result.deviceLabels.length + ")";
+        const list = document.createElement("ul");
+        for (const device of result.deviceLabels) {
+          const entry = document.createElement("li");
+          entry.textContent = (device.label ?? "Code only") + " · " + device.code;
+          list.append(entry);
+        }
+        details.append(summary, list);
+        line.append(details);
         $("shared").append(line);
       }
       $("preview").hidden = false;

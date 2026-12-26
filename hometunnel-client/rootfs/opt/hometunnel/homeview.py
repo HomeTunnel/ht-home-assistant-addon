@@ -9,10 +9,11 @@ import time
 
 import httpx
 
-from homeview_catalog import Catalog
+from homeview_catalog import Catalog, DEVICE_REGISTRY
 from homeview_checks import Collector, RequestFailure, parse_time, request_json, stamp
+from homeview_health import collect_health, preview_labels, supports_health
 from homeview_config import (
-    Identity, KINDS, MAX_DEVICES, MAX_TCP_SERVICES, POLICY, Settings,
+    HealthSharing, Identity, KINDS, MAX_DEVICES, MAX_TCP_SERVICES, POLICY, Settings,
     exceeded_limit, is_id, monitor_usage, new_id, parse_monitors,
 )
 
@@ -33,6 +34,22 @@ def integer(value, low, high):
 
 def encode(payload):
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def encode_report(report):
+    # Preserve the ordinary monitor report and the total when failures exceed the wire limit.
+    failures = report.get("homeHealth", {}).get("failedDevices")
+    if failures and failures["items"]:
+        items = failures["items"]
+        failures["items"] = []
+        remaining = POLICY["maxBodyBytes"] - len(encode(report)) - 1  # complete -> truncated
+        for item in items:
+            remaining -= len(encode(item)) + bool(failures["items"])
+            if remaining < 0:
+                failures["status"] = "truncated"
+                break
+            failures["items"].append(item)
+    return encode(report)
 
 
 def parse_config(data):
@@ -127,6 +144,9 @@ class Reporter:
     def accept_config(self, config):
         if self.config and self.config["schemaVersion"] != config["schemaVersion"]:
             self.registered = self.manifest_pending = self.report_pending = None
+        if self.report_pending and supports_health(self.config) and not supports_health(config):
+            self.next_sequence = max(self.next_sequence, self.report_pending[1] + 1)
+            self.report_pending = None
         self.config = config
         now = self.clock()
         self.next_config = now + POLICY["reportIntervalSeconds"]
@@ -291,15 +311,25 @@ class Reporter:
                 if snapshot is None or not allowed():
                     return
                 observations, evidence = snapshot if version == 2 else (snapshot, None)
+                health = None
+                if supports_health(self.config) and getattr(selection, "health", None):
+                    try:
+                        health = await asyncio.wait_for(collect_health(collector, identity, selection, allowed),
+                                                        max(0, self.lease - self.clock()))
+                    except asyncio.TimeoutError:
+                        return
+                    if not allowed():
+                        return
                 observed_at = self.wall()
                 # Core and transport stalls must not yield misleading or invalid timestamps.
                 observed_time = parse_time(observed_at)
                 if any(not 0 <= (observed_time - parse_time(item["checkedAt"])).total_seconds() <= 60 for item in observations):
                     raise RequestFailure(422)
-                body = encode({
+                body = encode_report({
                     "schemaVersion": version, "sessionId": self.registered[2],
                     "manifestRevision": self.registered[1], "sequence": self.next_sequence,
                     "observedAt": observed_at, "observations": observations,
+                    **({"homeHealth": health} if health is not None else {}),
                     **({"entityApiStatus": evidence} if evidence is not None else {}),
                 })
                 if len(body) > POLICY["maxBodyBytes"]:
@@ -361,7 +391,12 @@ class HomeviewRuntime:
             if self.reporter.key == (identity, selection.revision) and self.reporter.manifest_rejected:
                 status = "review_settings"
         config = self.portal_config(identity)
+        health = selection.health if selection else None
         return {
+            "homeHealthSupported": supports_health(config),
+            "homeHealthReviewed": health is not None,
+            "shareSystemHealth": health.system if health else True,
+            "reportFailedDevices": health.failures if health else True,
             "protocol": config["schemaVersion"] if config else None,
             "activationAvailable": bool(config and config.get("activationGeneration")),
             "maxMonitors": POLICY["maxMonitors"],
@@ -397,7 +432,15 @@ class HomeviewRuntime:
         identity, current, epoch = self._selection(for_preview=True)
         if not identity or not current or body.get("revision") != current.revision:
             raise ValueError("selection_changed")
-        if set(body) != {"revision", "monitors"} or not isinstance(body["monitors"], list):
+        health = None
+        names = []
+        if set(body) == {"revision", "monitors", "shareSystemHealth", "reportFailedDevices"}:
+            if type(body["shareSystemHealth"]) is not bool or type(body["reportFailedDevices"]) is not bool:
+                raise ValueError("invalid_settings")
+            health = HealthSharing(body["shareSystemHealth"], body["reportFailedDevices"])
+        elif set(body) != {"revision", "monitors"}:
+            raise ValueError("invalid_settings")
+        if not isinstance(body["monitors"], list):
             raise ValueError("invalid_settings")
         if not body["monitors"]:
             raise ValueError("no_checks")
@@ -466,6 +509,10 @@ class HomeviewRuntime:
         v1_compatible = any(m.kind == "ha_api" for m in monitors) and all(m.kind in KINDS for m in monitors)
         if not v1_compatible and (not config or config["schemaVersion"] != 2):
             raise ValueError("v2_required")
+        if health and health.failures:
+            devices, = await self.catalog.fetch((DEVICE_REGISTRY,))
+            approvals, names = preview_labels(identity, devices, monitors)
+            health = HealthSharing(health.system, True, approvals)
         token = new_id()
         activation = config.get("activationGeneration") if config else None
         with self.lock:
@@ -474,8 +521,8 @@ class HomeviewRuntime:
             # Keep a bounded number of short-lived previews across browser tabs.
             if len(self.previews) >= 8:
                 self.previews.pop(next(iter(self.previews)))
-            self.previews[token] = (self.clock() + PREVIEW_TTL, user, identity, current.revision, monitors, activation)
-        return {"preview": token, "monitors": [
+            self.previews[token] = (self.clock() + PREVIEW_TTL, user, identity, current.revision, monitors, activation, health)
+        return {"preview": token, "deviceLabels": names, "monitors": [
             {key: value for key, value in m.manifest().items() if key != "id"} for m in monitors
         ]}
 
@@ -486,11 +533,11 @@ class HomeviewRuntime:
             if (not identity or not pending or pending[1] != user or pending[2] != identity
                     or identity.scope == self.blocked_scope):
                 raise ValueError("selection_changed")
-            deadline, _, _, revision, monitors, activation = pending
+            deadline, _, _, revision, monitors, activation, health = pending
             if deadline <= self.clock():
                 current = self.settings.get(identity)
                 raise ValueError("confirmation_expired" if current and current.revision == revision else "selection_changed")
-            self.settings.commit(identity, revision, monitors, activation)
+            self.settings.commit(identity, revision, monitors, activation, health)
             self.epoch += 1
             self.previews.clear()
         self.interrupt()

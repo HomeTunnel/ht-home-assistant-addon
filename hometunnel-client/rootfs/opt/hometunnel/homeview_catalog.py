@@ -11,7 +11,7 @@ import secrets
 import time
 import unicodedata
 
-from homeview_config import CONTACT_CLASSES, ENTITY, is_id
+from homeview_config import CONTACT_CLASSES, ENTITY, MAX_ENTRIES, is_id
 
 CORE_SOCKET = "ws://supervisor/core/websocket"
 ENTITY_REGISTRY = "config/entity_registry/list"
@@ -20,7 +20,6 @@ CORE_STATES = "get_states"
 CORE_USERS = "config/auth/list"
 COMMANDS = {ENTITY_REGISTRY, DEVICE_REGISTRY, CORE_STATES, CORE_USERS}
 MAX_MESSAGE = 8 * 1024 * 1024
-MAX_ENTRIES = 12000
 CATALOG_TTL = 60
 PAGE_SIZE = 40
 CORE_TIMEOUT = 6
