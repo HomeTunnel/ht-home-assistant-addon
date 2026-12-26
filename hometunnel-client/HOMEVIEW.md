@@ -175,6 +175,11 @@ startup. The tunnel heartbeat has its own timestamp. Opening **Choose what to
 monitor** keeps the status refreshing every 15 seconds. If reporting stalls,
 note the phase and HTTP status. Do not share tokens, device IDs or raw logs.
 
+If the add-on has no current portal configuration, you can still review and
+confirm checks locally. This replaces your local selection. The collector
+rechecks compatibility and authorization before sharing. A confirmed V1
+portal still blocks checks that require V2, including open or closed contacts.
+
 A rejected monitor registration still requires review. If a report with
 optional home health receives HTTP 400 or 413, the collector checks portal
 consent again and retries with fresh selected checks under a new sequence.

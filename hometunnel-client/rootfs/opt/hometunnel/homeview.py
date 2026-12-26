@@ -34,6 +34,10 @@ def integer(value, low, high):
     return type(value) is int and low <= value <= high
 
 
+def requires_v2(monitors):
+    return not any(m.kind == "ha_api" for m in monitors) or any(m.kind not in KINDS for m in monitors)
+
+
 def encode(payload):
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
@@ -286,8 +290,7 @@ class Reporter:
                 if not selection.enabled:
                     acknowledge_disable()
                 return
-            if selection.enabled and version == 1 and (not any(m.kind == "ha_api" for m in selection.monitors)
-                    or any(m.kind not in KINDS for m in selection.monitors)):
+            if selection.enabled and version == 1 and requires_v2(selection.monitors):
                 self.status = "v2_required"
                 return
             if not self.registered or self.next_sequence > MAX_SEQUENCE:
@@ -552,14 +555,15 @@ class HomeviewRuntime:
         limit = exceeded_limit(monitor_usage(monitors))
         if limit:
             raise ValueError(limit)
-        config = self.portal_config(identity)
-        v1_compatible = any(m.kind == "ha_api" for m in monitors) and all(m.kind in KINDS for m in monitors)
-        if not v1_compatible and (not config or config["schemaVersion"] != 2):
-            raise ValueError("v2_required")
         if health and health.failures:
             devices, = await self.catalog.fetch((DEVICE_REGISTRY,))
             approvals, names = preview_labels(identity, devices, monitors)
             health = HealthSharing(health.system, True, approvals)
+        # An expired or unavailable config says nothing about the portal version.
+        # Local approval cannot grant activation or a reporting lease by itself.
+        config = self.portal_config(identity)
+        if config and config["schemaVersion"] == 1 and requires_v2(monitors):
+            raise ValueError("v2_required")
         token = new_id()
         activation = config.get("activationGeneration") if config else None
         with self.lock:
@@ -569,7 +573,7 @@ class HomeviewRuntime:
             if len(self.previews) >= 8:
                 self.previews.pop(next(iter(self.previews)))
             self.previews[token] = (self.clock() + PREVIEW_TTL, user, identity, current.revision, monitors, activation, health)
-        return {"preview": token, "deviceLabels": names, "monitors": [
+        return {"preview": token, "portalPending": config is None, "deviceLabels": names, "monitors": [
             {key: value for key, value in m.manifest().items() if key != "id"} for m in monitors
         ]}
 
@@ -584,6 +588,9 @@ class HomeviewRuntime:
             if deadline <= self.clock():
                 current = self.settings.get(identity)
                 raise ValueError("confirmation_expired" if current and current.revision == revision else "selection_changed")
+            config = self.portal_config(identity)
+            if config and config["schemaVersion"] == 1 and requires_v2(monitors):
+                raise ValueError("v2_required")
             self.settings.commit(identity, revision, monitors, activation, health)
             self.epoch += 1
             self.previews.clear()

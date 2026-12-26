@@ -47,7 +47,7 @@ document.addEventListener("DOMContentLoaded", () => {
     entity_changed: "This entity is no longer available for this device. Remove this row and use the picker to select it again.",
     check_changed: "This entity no longer supports the chosen value check. Turn off that check or select the entity again.",
     custom_label_required: "The suggested device name cannot be shared. Select Customize shared label and enter a label of 1 to 64 characters without addresses or identifiers.",
-    v2_required: "The portal must support Homeview V2 to save these checks.",
+    v2_required: "The portal reported Homeview V1. These checks require V2. Your saved checks are unchanged.",
     no_checks: "Choose at least one entity, TCP service, or Home Assistant API check.",
     invalid_settings: "Review the check labels, entity selections, and TCP addresses or ports.",
     invalid_label: "Enter a shared label of 1 to 64 characters. Remove leading or trailing whitespace, credentials, and private identifiers.",
@@ -234,11 +234,12 @@ document.addEventListener("DOMContentLoaded", () => {
     if (state.enabled && !state.homeHealthReviewed) {
       healthHelp.push("Review and save to start sharing home health.");
     }
-    if (state.paired && !state.homeHealthSupported) {
+    if (state.paired && state.protocol && !state.homeHealthSupported) {
       healthHelp.push("Home health reports will start when the portal confirms support.");
     }
     $("health-help").textContent = healthHelp.join(" ");
     $("portal-help").textContent = state.activationAvailable ? "The portal owner has authorized activation from this add-on."
+      : state.paired && !state.protocol ? "Waiting for the portal configuration. You can still review your checks locally."
       : state.protocol === 1 ? "This portal uses Homeview V1. Keep the Home Assistant API check enabled. Contact, light and switch values require V2."
       : "If monitoring is paused or needs approval, enable it for this home in the HomeTunnel portal.";
   }
@@ -276,7 +277,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     $("disable").hidden = !state.enabled;
     $("open-picker").disabled = $("review").disabled = !state.paired;
-    $("apply").textContent = state.enabled ? "Save and share these checks" : "Enable and share these checks";
     $("picker").hidden = true;
     pickerRequest?.abort();
     clearTimeout(pickerTimer);
@@ -472,6 +472,13 @@ document.addEventListener("DOMContentLoaded", () => {
       const result = await call("POST", "/preview", { revision, monitors, shareSystemHealth, reportFailedDevices });
       if (!stillCurrent()) return;
       preview = result.preview;
+      $("apply").textContent = result.portalPending ? "Save locally and share when authorized"
+        : selected.enabled ? "Save and share these checks" : "Enable and share these checks";
+      if (result.portalPending) {
+        const notice = document.createElement("li");
+        notice.textContent = "Portal configuration is unavailable. These settings will replace your local selection. Sharing requires a compatible portal and active permission for this home.";
+        $("shared").append(notice);
+      }
       for (const [index, check] of result.monitors.entries()) {
         entries[index]?.updateSuggestion?.(check.label);
         const line = document.createElement("li");

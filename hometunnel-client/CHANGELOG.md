@@ -2,6 +2,7 @@
 
 ## 2.2.1 — Homeview report recovery
 
+- Allow local review and confirmation when the portal configuration has expired or is unavailable. Keep V2-only checks blocked on confirmed V1 portals.
 - Continue selected checks if optional home health collection fails or the portal rejects an extended report with HTTP 400 or 413. Check consent again before a reduced report and retry the extension after five minutes.
 - Show the last Homeview receipt and request failures separately from the tunnel heartbeat in the administrator panel.
 - Clear the NetBird startup timeout when the agent observes a connected daemon.

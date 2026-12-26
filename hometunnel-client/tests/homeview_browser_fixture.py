@@ -55,6 +55,8 @@ def main():
             monitor = next(row for row in settings["monitors"] if row.get("entity") == "binary_sensor.contact")
             monitor["label"] = change["savedLabel"]
             path.write_text(json.dumps(settings), encoding="utf-8")
+        if change.get("expireConfig"):
+            runtime.reporter.next_config = 0
         if change.get("repair"):
             paired.update(home_id="new-home", binding={"binding_id": "new-binding"})
         return control

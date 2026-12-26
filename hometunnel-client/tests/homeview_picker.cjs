@@ -298,3 +298,23 @@ pickerTest("home health defaults on, previews only safe names and remembers an o
     await expect(id("failures")).not.toBeChecked();
     await expect(id("system")).toBeChecked();
 });
+
+pickerTest("a saved contact stays reviewable when the portal config expires",
+  async ({ id, button, row, review, addEntity, control, reopen }) => {
+    await button("Find an entity").click();
+    await addEntity("binary_sensor.contact");
+    await row("Entry sensor · A Contact").getByLabel("Share open or closed").check();
+    await review.click();
+    await id("apply").click();
+    await expect(button("Stop sharing")).toBeVisible();
+    await control({ expireConfig: true });
+    await reopen();
+    await expect(id("portal-help")).toContainText("Waiting for the portal configuration");
+    await review.click();
+    await expect(id("shared")).toContainText("Open or closed");
+    await expect(id("shared")).toContainText("Portal configuration is unavailable");
+    await expect(id("apply")).toHaveText("Save locally and share when authorized");
+    await id("apply").click();
+    await expect(id("preview")).toBeHidden();
+    await expect(row("binary_sensor.contact").getByLabel("Share open or closed")).toBeChecked();
+});
