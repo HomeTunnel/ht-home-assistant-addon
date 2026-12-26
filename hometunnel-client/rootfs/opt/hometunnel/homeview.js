@@ -26,6 +26,7 @@ document.addEventListener("DOMContentLoaded", () => {
     deleted: "Monitoring data was deleted in the portal.",
     never_enabled: "Waiting for authorization to enable monitoring.",
     waiting_portal: "Waiting for the portal.",
+    collector_error: "The Homeview collector stopped unexpectedly. Retrying automatically.",
     reporting: "Selected checks are reporting to HomeTunnel.",
     unsupported: "Homeview is unavailable on this portal.",
     v2_required: "These checks require a Homeview V2 portal.",
@@ -216,6 +217,19 @@ document.addEventListener("DOMContentLoaded", () => {
   function displayStatus(state) {
     $("status").textContent = state.paired ? statuses[state.status] || statuses.waiting_portal
       : "Pair this add-on with HomeTunnel to set up Homeview.";
+    if (state.requestError) {
+      const { phase, status, invalidResponse } = state.requestError;
+      const detail = status ? "HTTP " + status : invalidResponse ? "unexpected response" : "request failed";
+      $("status").textContent += " Homeview " + phase + " failed (" + detail + "). Retrying automatically.";
+    }
+    if (state.homeHealthIssue) {
+      $("status").textContent += state.homeHealthIssue === "rejected"
+        ? " The portal rejected a report with home health. Retrying home health in a few minutes."
+        : " Home health collection failed. Retrying on the next check.";
+    }
+    if (state.lastReportReceivedAt) {
+      $("status").textContent += " Last portal receipt " + new Date(state.lastReportReceivedAt).toLocaleString() + ".";
+    }
     const healthHelp = [];
     if (state.enabled && !state.homeHealthReviewed) {
       healthHelp.push("Review and save to start sharing home health.");

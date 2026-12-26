@@ -4695,7 +4695,11 @@ def persist_netbird_agent_status(status: Dict[str, Any]) -> Dict[str, Any]:
     caller's pre-discovery state.
     """
     latest_state = read_json_file(STATE_PATH, default_state())
-    if bool(latest_state.get("agent_running")) is True and dict(latest_state.get("netbird") or {}) == status:
+    if status.get("connected") is True and latest_state.get("last_error") == "netbird_daemon_failed:daemon_ready_timeout":
+        # The daemon has recovered. Do not carry its startup error into the
+        # next heartbeat summary or clear independent portal/route errors.
+        latest_state["last_error"] = None
+    elif bool(latest_state.get("agent_running")) is True and dict(latest_state.get("netbird") or {}) == status:
         LOG.debug('netbird_agent_state_persistence_skipped_unchanged')
         return latest_state
     latest_state["agent_running"] = True

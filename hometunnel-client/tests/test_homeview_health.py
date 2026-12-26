@@ -212,3 +212,92 @@ class HealthRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     await step()
                     self.assertNotIn("homeHealth", json.loads(portal.reports[-1]))
                     self.assertEqual(core.await_count, int(expected))
+
+
+class ReportRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.seconds = 0
+        self.saved = selection()
+        self.portal = FakePortal()
+        self.portal.value = fixture("config") | {"homeHealthVersion": 1, "session": None, "manifestRevision": 0}
+        self.reporter = Reporter(lambda: self.seconds, jitter=lambda: 0)
+        self.collector = Collector(None, lambda: None)
+        self.collector.collect_v2 = AsyncMock(return_value=([observation(MONITORS[0], "responding")], None))
+        self.accept = self.portal.report
+        self.attempts = []
+
+    async def step(self, seconds):
+        self.seconds = seconds
+        await self.reporter.step(self.saved, IDENTITY, self.portal, self.collector, lambda: True, lambda: None)
+
+    async def reject_extended(self, body):
+        self.attempts.append(json.loads(body))
+        if "homeHealth" in self.attempts[-1]:
+            raise RequestFailure(400)
+        await self.accept(body)
+        return EVENT
+
+    async def test_explicit_rejection_keeps_selected_checks_fresh_and_retries_extension(self):
+        self.portal.report = self.reject_extended
+        await self.step(0)
+        self.assertEqual(self.reporter.request_error, {"phase": "report", "status": 400, "invalidResponse": False})
+        self.assertIsNone(self.reporter.last_receipt)
+        await self.step(2)
+        self.assertEqual(self.reporter.last_receipt, EVENT)
+        self.assertEqual(self.reporter.status, "reporting")
+        self.assertEqual(self.reporter.health_issue, "rejected")
+        await self.step(62)
+        self.assertEqual([row["sequence"] for row in self.attempts], [1, 2, 3])
+        self.assertEqual(["homeHealth" in row for row in self.attempts], [True, False, False])
+        self.assertEqual(self.collector.collect_v2.await_count, 3)
+        self.portal.report = self.accept
+        await self.step(302)
+        self.assertIn("homeHealth", json.loads(self.portal.reports[-1]))
+        self.assertIsNone(self.reporter.health_issue)
+
+    async def test_ingress_diagnostics_are_scoped_to_the_active_revision(self):
+        with tempfile.TemporaryDirectory() as root:
+            runtime = HomeviewRuntime(Path(root) / "settings", pairing)
+            runtime.settings._write(self.saved)
+            runtime.reporter = self.reporter
+            self.portal.report = self.reject_extended
+            await self.step(0)
+            self.assertEqual(runtime.view()["requestError"]["phase"], "report")
+            await self.step(2)
+            view = runtime.view()
+            self.assertEqual(view["lastReportReceivedAt"], EVENT)
+            self.assertEqual(view["homeHealthIssue"], "rejected")
+            self.assertIsNone(view["requestError"])
+            runtime.settings._write(replace(self.saved, revision="another"))
+            self.assertIsNone(runtime.view()["lastReportReceivedAt"])
+            self.assertIsNone(runtime.view()["homeHealthIssue"])
+
+    async def test_pause_before_reduced_retry_prevents_collection_and_writes(self):
+        self.portal.report = self.reject_extended
+        await self.step(0)
+        self.portal.value.update(enabled=False, decision="paused", session=None, consentGeneration=None)
+        await self.step(2)
+        self.assertEqual(self.reporter.status, "paused")
+        self.assertEqual(len(self.attempts), 1)
+        self.collector.collect_v2.assert_awaited_once()
+
+    async def test_optional_collector_errors_never_disclose_text_or_suppress_checks(self):
+        for i, error in enumerate((TimeoutError(), RuntimeError("private-error"))):
+            with patch("homeview.collect_health", AsyncMock(side_effect=error)):
+                await self.step(i * 61)
+                self.assertEqual(self.reporter.status, "reporting")
+                self.assertEqual(self.reporter.health_issue, "collection")
+                self.assertNotIn(b"private-error", self.portal.reports[-1])
+                self.assertNotIn("homeHealth", json.loads(self.portal.reports[-1]))
+        self.assertEqual(len(self.portal.reports), 2)
+
+    async def test_transient_failure_preserves_exact_bytes(self):
+        self.portal.report = AsyncMock(side_effect=RequestFailure(503))
+        await self.step(0)
+        body = self.portal.report.call_args.args[0]
+        self.assertIn("homeHealth", json.loads(body))
+        self.portal.report = self.accept
+        await self.step(2)
+        self.assertEqual(self.portal.reports, [body])
+        self.assertIsNone(self.reporter.health_issue)
+        self.collector.collect_v2.assert_awaited_once()

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.1 — Homeview report recovery
+
+- Continue selected checks if optional home health collection fails or the portal rejects an extended report with HTTP 400 or 413. Check consent again before a reduced report and retry the extension after five minutes.
+- Show the last Homeview receipt and request failures separately from the tunnel heartbeat in the administrator panel.
+- Clear the NetBird startup timeout when the agent observes a connected daemon.
+
 ## 2.2.0 — Homeview home health
 
 - Share backup times and job status, Home Assistant OS version and update status with a compatible portal.

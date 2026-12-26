@@ -167,6 +167,21 @@ no longer resolves any selected entity and no selected state request can
 provide reachability evidence. An unchanged sleeping sensor's source
 timestamp remains visible where the integration provides it.
 
+## When the portal shows no recent report
+
+Open **HomeTunnel → Homeview** in Home Assistant. The last receipt comes from
+the portal's Homeview response for the current selection since collector
+startup. The tunnel heartbeat has its own timestamp. Opening **Choose what to
+monitor** keeps the status refreshing every 15 seconds. If reporting stalls,
+note the phase and HTTP status. Do not share tokens, device IDs or raw logs.
+
+A rejected monitor registration still requires review. If a report with
+optional home health receives HTTP 400 or 413, the collector checks portal
+consent again and retries with fresh selected checks under a new sequence.
+It tries home health again after five minutes. Timeouts while collecting
+optional local data also leave selected checks available. Ambiguous report
+writes continue to retry the identical bytes within the freshness window.
+
 ## Automated verification
 
 Use Python 3.12 and the hash-pinned requirements in

@@ -20,6 +20,8 @@ from homeview_config import (
 MAX_REVISION = 2147483647
 MAX_SEQUENCE = 9007199254740990
 PREVIEW_TTL = 120
+HEALTH_RETRY_SECONDS = 300
+HEALTH_TIMEOUT = 15
 
 
 class ReviewError(ValueError):
@@ -56,23 +58,23 @@ def parse_config(data):
     if (type(data.get("schemaVersion")) is not int or data["schemaVersion"] not in (1, 2)
             or type(data.get("enabled")) is not bool or data.get("policy") != POLICY
             or not integer(data.get("manifestRevision"), 0, MAX_REVISION)):
-        raise RequestFailure()
+        raise RequestFailure(invalid_response=True)
     session, generation = data.get("session"), data.get("consentGeneration")
     if data["enabled"] and not is_id(generation):
-        raise RequestFailure()
+        raise RequestFailure(invalid_response=True)
     if not data["enabled"] and (session is not None or generation is not None):
-        raise RequestFailure()
+        raise RequestFailure(invalid_response=True)
     if session is not None and (
             not isinstance(session, dict) or not is_id(session.get("id")) or not is_id(session.get("bootId"))
             or not integer(session.get("nextSequence"), 1, MAX_SEQUENCE + 1) or data["manifestRevision"] == 0):
-        raise RequestFailure()
+        raise RequestFailure(invalid_response=True)
     if data["schemaVersion"] == 2:
         decision, activation = data.get("decision"), data.get("activationGeneration")
         if (decision not in ("never_enabled", "active", "paused", "deleted", "owner_confirmation_required")
                 or data["enabled"] != (decision == "active")
                 or "activationGeneration" not in data
                 or (activation is not None and (not is_id(activation) or decision != "never_enabled"))):
-            raise RequestFailure()
+            raise RequestFailure(invalid_response=True)
     return data
 
 
@@ -110,8 +112,10 @@ class Portal:
 
     async def report(self, body):
         data = await self.mutation("POST", "reports", body)
-        if not parse_time(data.get("receivedAt")) or type(data.get("duplicate")) is not bool:
-            raise RequestFailure()
+        received = parse_time(data.get("receivedAt"))
+        if not received or type(data.get("duplicate")) is not bool:
+            raise RequestFailure(invalid_response=True)
+        return stamp(received)
 
 
 class Reporter:
@@ -135,6 +139,10 @@ class Reporter:
         self.manifest_pending = None
         self.report_pending = None
         self.manifest_rejected = False
+        self.last_receipt = None
+        self.request_error = None
+        self.health_retry_at = 0
+        self.health_issue = None
         self.failures = 0
 
     def invalidate_reporting(self):
@@ -242,6 +250,7 @@ class Reporter:
             self.status = review
         if self.clock() < self.next_attempt:
             return
+        phase = "config"
         try:
             if self.clock() >= self.next_config or self.config is None:
                 config = await portal.config()
@@ -264,6 +273,7 @@ class Reporter:
             if (version == 2 and selection.enabled and not self.config["enabled"] and activation
                     and activation == getattr(selection, "activation_generation", None) and current()):
                 # The local selection revision is a persisted idempotency key.
+                phase = "activation"
                 answer = await portal.activate(encode({
                     "schemaVersion": 2, "requestId": selection.revision, "activationGeneration": activation,
                 }))
@@ -282,6 +292,7 @@ class Reporter:
                 return
             if not self.registered or self.next_sequence > MAX_SEQUENCE:
                 self.status = "waiting_portal"
+                phase = "registration"
                 if not await self.register(portal, selection, current):
                     return
                 if not selection.enabled:
@@ -302,6 +313,7 @@ class Reporter:
             if not pending:
                 if self.clock() < self.next_sample:
                     return
+                phase = "collection"
                 started = self.clock()
                 try:
                     collect = collector.collect_v2 if version == 2 else collector.collect
@@ -312,12 +324,20 @@ class Reporter:
                     return
                 observations, evidence = snapshot if version == 2 else (snapshot, None)
                 health = None
-                if supports_health(self.config) and getattr(selection, "health", None):
+                if not supports_health(self.config):
+                    self.health_issue = None
+                    self.health_retry_at = 0
+                elif getattr(selection, "health", None) and self.clock() >= self.health_retry_at:
+                    # Optional enrichment must not starve the selected checks. Leave
+                    # enough time to send their observations within the 60s window.
+                    budget = min(HEALTH_TIMEOUT, started + 58 - self.clock(), self.lease - self.clock())
                     try:
-                        health = await asyncio.wait_for(collect_health(collector, identity, selection, allowed),
-                                                        max(0, self.lease - self.clock()))
-                    except asyncio.TimeoutError:
-                        return
+                        health = await asyncio.wait_for(collect_health(collector, identity, selection, allowed), budget)
+                        self.health_issue = None
+                    except Exception:
+                        # Never expose exception text or partially collected data.
+                        # Cancellation still propagates on stop or a consent change.
+                        self.health_issue = "collection"
                     if not allowed():
                         return
                 observed_at = self.wall()
@@ -337,13 +357,35 @@ class Reporter:
                 self.report_pending = pending = (started, self.next_sequence, body)
                 self.next_sample = started + POLICY["reportIntervalSeconds"] + self.jitter()
             if allowed():
-                await portal.report(pending[2])
+                phase = "report"
+                try:
+                    receipt = await portal.report(pending[2])
+                except RequestFailure as error:
+                    if (error.status in (400, 413) and current() and "homeHealth" in json.loads(pending[2])):
+                        # Only an explicit payload rejection permits a reduced report.
+                        # Re-check consent and collect fresh evidence under a new
+                        # sequence. Ambiguous writes continue to retry identical bytes.
+                        self.health_retry_at = self.clock() + HEALTH_RETRY_SECONDS
+                        self.health_issue = "rejected"
+                        self.next_sequence = max(self.next_sequence, pending[1] + 1)
+                        self.report_pending = None
+                        self.next_config = self.next_sample = 0
+                    raise
+                if not current():
+                    return
+                self.last_receipt = receipt
+                self.request_error = None
                 self.next_sequence = max(pending[1] + 1, self.next_sequence)
                 self.report_pending = None
                 self.status = "reporting"
             self.failures = 0
         except RequestFailure as error:
             if current():
+                self.request_error = {
+                    "phase": phase,
+                    "status": error.status if integer(error.status, 100, 599) else None,
+                    "invalidResponse": error.invalid_response,
+                }
                 self.handle_failure(error)
                 if review:
                     self.status = review
@@ -392,7 +434,12 @@ class HomeviewRuntime:
                 status = "review_settings"
         config = self.portal_config(identity)
         health = selection.health if selection else None
+        reporter = self.reporter
+        active = bool(selection and selection.enabled and reporter.key == (identity, selection.revision))
         return {
+            "lastReportReceivedAt": reporter.last_receipt if active else None,
+            "requestError": reporter.request_error if active and status == "waiting_portal" else None,
+            "homeHealthIssue": reporter.health_issue if active and status == "reporting" else None,
             "homeHealthSupported": supports_health(config),
             "homeHealthReviewed": health is not None,
             "shareSystemHealth": health.system if health else True,
@@ -591,7 +638,7 @@ class HomeviewRuntime:
             try:
                 asyncio.run(self._loop())
             except Exception:
-                self.reporter.status = "waiting_portal"
+                self.reporter.status = "collector_error"
                 self.stop_event.wait(5)
 
     async def _loop(self):
