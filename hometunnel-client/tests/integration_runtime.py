@@ -88,7 +88,10 @@ class RuntimeSecurityTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.headers["cache-control"], "private, no-store")
                     self.assertFalse(response.json()["enabled"])
+                    self.assertTrue(response.json()["reportFailedDevices"])
+                    self.assertFalse(response.json()["homeHealthReviewed"])
                     enabled = {
+                        "reportFailedDevices": False, "shareSystemHealth": True,
                         "revision": response.json()["revision"],
                         "monitors": [{"kind": "ha_api", "label": "Home Assistant"}],
                     }
@@ -99,6 +102,8 @@ class RuntimeSecurityTests(unittest.IsolatedAsyncioTestCase):
                     saved = await client.post(path, json=confirmation, headers=headers)
                     self.assertEqual(saved.status_code, 200, saved.text)
                     self.assertTrue(saved.json()["enabled"])
+                    self.assertFalse(saved.json()["reportFailedDevices"])
+                    self.assertTrue(saved.json()["homeHealthReviewed"])
                     self.assertNotIn("test-credential", saved.text)
                     self.assertEqual((await client.post(path, json=confirmation, headers=headers)).status_code, 409)
                     off = await client.post(path, json={"enabled": False}, headers=headers)
@@ -185,7 +190,7 @@ class RuntimeSecurityTests(unittest.IsolatedAsyncioTestCase):
                                              "entity": "sensor.item_5", "registryId": "entity-5", "deviceId": "device-5"}],
                                            v2=True)
                     for additions, error in ((extra, "device_limit"), (parse_monitors(tcp[3:], v2=True), "tcp_limit")):
-                        runtime.previews[token] = (*pending[:4], pending[4] + additions, pending[5])
+                        runtime.previews[token] = (*pending[:4], pending[4] + additions, *pending[5:])
                         denied = await client.post(path, json={"preview": token})
                         self.assertEqual((denied.status_code, denied.json()["error"]), (400, error))
                         self.assertFalse(runtime.view()["enabled"])

@@ -1,7 +1,7 @@
 """Local Homeview selections, scoped to the paired device and home."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import ipaddress
 import json
 import os
@@ -269,6 +269,31 @@ def parse_monitors(value, previous=(), *, stored=False, v2=False):
     return tuple(monitors)
 
 
+# Space for the original selection plus one 128-bit approval per registry device.
+MAX_ENTRIES = 12000
+MAX_SETTINGS_BYTES = 65536 + 36 * MAX_ENTRIES
+
+
+@dataclass(frozen=True)
+class HealthSharing:
+    system: bool
+    failures: bool
+    approvals: tuple[str, ...] = field(default=(), repr=False)
+
+    @classmethod
+    def read(cls, value):
+        if value is None:
+            return None
+        if (not isinstance(value, dict) or type(value.get("system")) is not bool
+                or type(value.get("failures")) is not bool):
+            raise ValueError("invalid_settings")
+        approvals = value.get("approvals")
+        if (not isinstance(approvals, list) or len(approvals) > MAX_ENTRIES
+                or any(not isinstance(a, str) or not re.fullmatch(r"[a-f0-9]{32}", a) for a in approvals)):
+            raise ValueError("invalid_settings")
+        return cls(value["system"], value["failures"], tuple(approvals))
+
+
 @dataclass(frozen=True)
 class Selection:
     scope: tuple[str, ...]
@@ -277,6 +302,7 @@ class Selection:
     disable_pending: bool
     monitors: tuple[Monitor, ...]
     activation_generation: str | None = None
+    health: HealthSharing | None = None
 
 
 
@@ -288,8 +314,8 @@ class Settings:
     def _read(self, identity):
         try:
             with self.path.open("rb") as handle:
-                raw = handle.read(65537)
-            saved = json.loads(raw) if len(raw) <= 65536 else {}
+                raw = handle.read(MAX_SETTINGS_BYTES + 1)
+            saved = json.loads(raw) if len(raw) <= MAX_SETTINGS_BYTES else {}
             if identity is not None and saved["scope"] == list(identity.scope):
                 if not is_id(saved["revision"]) or type(saved["enabled"]) is not bool or type(saved["disable_pending"]) is not bool:
                     raise ValueError()
@@ -297,7 +323,8 @@ class Settings:
                 if activation is not None and not is_id(activation):
                     raise ValueError()
                 return Selection(identity.scope, saved["revision"], saved["enabled"], saved["disable_pending"],
-                                 parse_monitors(saved["monitors"], stored=True, v2=True), activation)
+                                 parse_monitors(saved["monitors"], stored=True, v2=True), activation,
+                                 HealthSharing.read(saved.get("health")))
         except FileNotFoundError:
             return None
         except (ValueError, KeyError, TypeError, RecursionError):
@@ -327,6 +354,7 @@ class Settings:
                     "enabled": selection.enabled, "disable_pending": selection.disable_pending,
                     "monitors": [item.local(2 if v2 else 1) for item in selection.monitors],
                     "activation_generation": selection.activation_generation,
+                    "health": vars(selection.health) if selection.health else None,
                 }, handle, ensure_ascii=False)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -342,7 +370,8 @@ class Settings:
             enabled = body.get("enabled")
             if enabled is False and set(body) == {"enabled"}:
                 if current and current.enabled:
-                    current = Selection(current.scope, new_id(), False, True, current.monitors)
+                    current = replace(current, revision=new_id(), enabled=False, disable_pending=True,
+                                      activation_generation=None)
                     self._write(current)
                 return current
             if enabled is not True or set(body) != {"enabled", "monitors", "revision"}:
@@ -379,29 +408,30 @@ class Settings:
         if errors:
             raise ValueError(next(iter(errors.values())))
 
-    def _commit(self, current, monitors, activation):
+    def _commit(self, current, monitors, activation, health=None):
         limit = exceeded_limit(monitor_usage(monitors))
         if limit:
             raise ValueError(limit)
-        if current.enabled and current.monitors == monitors and current.activation_generation == activation:
+        if (current.enabled and current.monitors == monitors and current.activation_generation == activation
+                and current.health == health):
             return current
-        selected = Selection(current.scope, new_id(), True, False, monitors, activation)
+        selected = Selection(current.scope, new_id(), True, False, monitors, activation, health)
         self._write(selected)
         return selected
 
-    def commit(self, identity, revision, monitors, activation):
+    def commit(self, identity, revision, monitors, activation, health=None):
         with self.lock:
             current = self._read(identity)
             if current is None or current.revision != revision:
                 raise ValueError("selection_changed")
             self.validate_labels(identity, monitors)
-            return self._commit(current, monitors, activation)
+            return self._commit(current, monitors, activation, health)
 
     def acknowledge_disable(self, identity, revision):
         with self.lock:
             current = self._read(identity)
             if current and not current.enabled and current.revision == revision and current.disable_pending:
-                self._write(Selection(current.scope, revision, False, False, current.monitors))
+                self._write(replace(current, disable_pending=False))
 
     def clear(self):
         with self.lock:

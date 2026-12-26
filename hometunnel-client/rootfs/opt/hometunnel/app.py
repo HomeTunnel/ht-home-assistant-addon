@@ -6989,6 +6989,13 @@ def index() -> str:
               <label id="homeview-ha-label-row">Shared label <input id="homeview-ha-label" maxlength="64"></label>
             </fieldset>
             <fieldset>
+              <legend>Home health</legend>
+              <label><span><input id="homeview-system" type="checkbox" checked> Share backup status and Home Assistant OS version and updates</span></label>
+              <label><span><input id="homeview-failures" type="checkbox" checked> Report failed or unresponsive devices, including devices I haven’t selected</span></label>
+              <p class="muted">Only devices with a failure signal appear in this report. You can review their shared names before saving. These devices don’t use monitoring slots.</p>
+              <p id="homeview-health-help" class="muted" role="status"></p>
+            </fieldset>
+            <fieldset>
               <legend>Devices and entities — up to 5 devices</legend>
               <p id="homeview-device-count" class="muted" aria-live="polite"></p>
               <p id="homeview-legacy-devices" class="muted" hidden>Each saved entity without a verified device identity counts as one device. To group it with its device, remove it and select it again from the picker.</p>
@@ -7015,7 +7022,7 @@ def index() -> str:
               <button type="submit" id="homeview-review" disabled>Review sharing</button>
               <button type="button" class="secondary" id="homeview-disable" hidden>Stop sharing</button>
             </div>
-            <p class="muted">Choose at least one check to enable monitoring.</p>
+            <p class="muted">Choose at least one API, entity or TCP check to enable monitoring.</p>
           </form>
           <div id="homeview-preview" hidden>
             <h3>What HomeTunnel receives</h3>

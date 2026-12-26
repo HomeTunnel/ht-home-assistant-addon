@@ -10,7 +10,7 @@ from starlette.responses import Response
 
 from integration_runtime import app
 from homeview import HomeviewRuntime, parse_config
-from homeview_catalog import CatalogError
+from homeview_catalog import CatalogError, DEVICE_REGISTRY
 from test_homeview import pairing
 from test_homeview_v2 import fixture
 
@@ -34,10 +34,13 @@ def main():
     paired = pairing()
     control = {"time": 0, "down": False, "reads": 0}
 
-    async def fetch(_):
-        control["reads"] += 1
+    async def fetch(commands):
+        if commands != (DEVICE_REGISTRY,):
+            control["reads"] += 1
         if control["down"]:
             raise CatalogError("core_unavailable")
+        if commands == (DEVICE_REGISTRY,):
+            return (devices,)
         return devices, registry, states
 
     @app.app.post("/_test/homeview")
