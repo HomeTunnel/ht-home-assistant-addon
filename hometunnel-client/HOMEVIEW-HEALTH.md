@@ -1,9 +1,38 @@
-# Portal implementation prompt for Homeview home health
+# Homeview home health contract
 
-Work only in `hometunnel-portal`. Audit the existing Homeview V2 routes, validation,
-data model, access controls, retention rules and home overview. Implement the
-following optional extension end to end, including migrations, tests and UI.
-Preserve existing V1 and V2 clients and keep tunnel heartbeats unchanged.
+## Low battery extension for add-on 2.2.2
+
+Deploy portal validation, storage and owner display before advertising
+`lowBatteryVersion: 1` alongside `homeHealthVersion: 1` on V2 config, activation
+and manifest responses. Without both integer capabilities, the add-on omits
+the battery section and continues compatible checks. No new endpoints or
+monitor slots are required.
+
+With local consent, the optional `homeHealth.lowBatteries` snapshot uses
+the same complete, truncated or unknown status, totals, ID and optional
+label rules as failed devices. Each item has an opaque ID and an optional
+reviewed label. When present, `batteryPercent` is a finite number from zero
+up to but excluding 100. Its absence indicates an active binary low warning.
+Never include a failure reason, raw identifier, threshold or inventory count
+in this snapshot. Example for one numeric reading and one binary warning
+
+```json
+{
+  "lowBatteries": {
+    "status": "complete",
+    "total": 2,
+    "items": [
+      {"id": "af120f3499887766554433221100abcd", "label": "Hall sensor", "batteryPercent": 12.5},
+      {"id": "11223344556677889900aabbccddeeff"}
+    ]
+  }
+}
+```
+
+Omission clears this snapshot. Suppress the snapshot during Core outages
+and startup. Unknown or partial reports cannot establish recovery. Do not add
+the count to individual monitor alerts because devices can overlap. Keep
+the existing 65,536-byte report cap across both lists and all observations.
 
 ## Negotiate support
 
@@ -48,7 +77,7 @@ The following JSON is the new field inside an otherwise standard V2 report.
 
 ## Validate and store
 
-Reject unknown properties. All three keys are required when `homeHealth` is
+Reject unknown properties. The original three keys are required when `homeHealth` is
 present. The system checkbox controls `backup` and `haos` together. Both are
 null when off. The independent device checkbox sends `failedDevices: null`
 when off. Clear disabled sections immediately. Omitted `homeHealth` means

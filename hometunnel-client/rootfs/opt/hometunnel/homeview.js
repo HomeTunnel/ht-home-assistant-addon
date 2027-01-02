@@ -237,11 +237,19 @@ document.addEventListener("DOMContentLoaded", () => {
     if (state.paired && state.protocol && !state.homeHealthSupported) {
       healthHelp.push("Home health reports will start when the portal confirms support.");
     }
+    if ($("batteries").checked && !state.lowBatterySupported) {
+      healthHelp.push("Battery alerts will start when the portal confirms support.");
+    }
     $("health-help").textContent = healthHelp.join(" ");
     $("portal-help").textContent = state.activationAvailable ? "The portal owner has authorized activation from this add-on."
       : state.paired && !state.protocol ? "Waiting for the portal configuration. You can still review your checks locally."
       : state.protocol === 1 ? "This portal uses Homeview V1. Keep the Home Assistant API check enabled. Contact, light and switch values require V2."
       : "If monitoring is paused or needs approval, enable it for this home in the HomeTunnel portal.";
+  }
+
+  function updateBatteries() {
+    $("threshold-row").hidden = $("threshold").disabled = !$("batteries").checked;
+    displayStatus(selected);
   }
 
   function updateHa() {
@@ -251,7 +259,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function render(state) {
     selected = state;
-    displayStatus(state);
+    $("batteries").checked = state.reportLowBatteries ?? false;
+    $("threshold").value = state.batteryThreshold ?? 20;
+    updateBatteries();
     entities.replaceChildren();
     services.replaceChildren();
     entityRows.clear();
@@ -427,6 +437,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return entries;
   }
 
+  $("batteries").addEventListener("change", updateBatteries);
   $("ha").addEventListener("change", updateHa);
   $("add-tcp").addEventListener("click", () => { tcpRow().focus(); draftChanged(); });
   form.addEventListener("input", (event) => {
@@ -460,6 +471,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const revision = selected.revision;
     const shareSystemHealth = $("system").checked;
     const reportFailedDevices = $("failures").checked;
+    const reportLowBatteries = $("batteries").checked;
+    const batteryThreshold = reportLowBatteries ? $("threshold").valueAsNumber : selected.batteryThreshold ?? 20;
     const currentForm = JSON.stringify(monitors);
     let formChanged = false;
     const invalidate = (event) => { if (!$("picker").contains(event.target)) formChanged = true; };
@@ -468,8 +481,12 @@ document.addEventListener("DOMContentLoaded", () => {
       && shareSystemHealth === $("system").checked && reportFailedDevices === $("failures").checked
       && JSON.stringify(readForm().map(({ check }) => check)) === currentForm;
     busy = true;
+    $("review").disabled = true;
+    $("review").textContent = "Preparing review…";
     try {
-      const result = await call("POST", "/preview", { revision, monitors, shareSystemHealth, reportFailedDevices });
+      const result = await call("POST", "/preview", {
+        revision, monitors, shareSystemHealth, reportFailedDevices, reportLowBatteries, batteryThreshold,
+      });
       if (!stillCurrent()) return;
       preview = result.preview;
       $("apply").textContent = result.portalPending ? "Save locally and share when authorized"
@@ -491,24 +508,43 @@ document.addEventListener("DOMContentLoaded", () => {
         line.textContent = "Last successful backup, latest job time and status, OS versions and update status.";
         $("shared").append(line);
       }
-      if (reportFailedDevices) {
+      const scan = result.deviceSnapshot;
+      if (reportFailedDevices || reportLowBatteries) {
+        const count = document.createElement("li");
+        count.textContent = "Scanned locally · " + scan.scanned + " devices";
+        $("shared").append(count);
+      }
+      const failures = { unavailable: "Unavailable", disconnected: "Disconnected", problem: "Problem" };
+      function showAlerts(title, section) {
         const line = document.createElement("li");
-        line.textContent = "Failures across all devices, including unselected ones. New, renamed or private names use a device code until reviewed.";
-        const details = document.createElement("details");
-        const summary = document.createElement("summary");
-        summary.textContent = "Review device names and codes (" + result.deviceLabels.length + ")";
-        const list = document.createElement("ul");
-        for (const device of result.deviceLabels) {
-          const entry = document.createElement("li");
-          entry.textContent = (device.label ?? "Code only") + " · " + device.code;
-          list.append(entry);
+        const heading = document.createElement("strong");
+        heading.textContent = title + " · " + (section.total ?? "No usable readings");
+        line.append(heading);
+        if (section.items.length) {
+          const list = document.createElement("ul");
+          for (const device of section.items) {
+            const entry = document.createElement("li");
+            const detail = device.reason ? failures[device.reason]
+              : device.batteryPercent == null ? "Low battery" : device.batteryPercent + "%";
+            entry.textContent = (device.label ?? "Code only") + " · " + device.id + " · " + detail;
+            list.append(entry);
+          }
+          line.append(list);
         }
-        details.append(summary, list);
-        line.append(details);
         $("shared").append(line);
       }
+      if (reportFailedDevices) showAlerts("Failed devices", scan.failedDevices);
+      if (reportLowBatteries) {
+        showAlerts("Low batteries (below " + batteryThreshold + "% or flagged low)", scan.lowBatteries);
+        if (!result.lowBatterySupported) {
+          const note = document.createElement("li");
+          note.textContent = "Battery alerts are pending portal support. You can save this setting locally.";
+          $("shared").append(note);
+        }
+      }
       $("preview").hidden = false;
-      $("apply").focus();
+      $("preview").setAttribute("tabindex", "-1");
+      $("preview").focus();
     } catch (error) {
       if (!stillCurrent()) return;
       let inline = false;
@@ -523,6 +559,8 @@ document.addEventListener("DOMContentLoaded", () => {
       $("error").textContent = inline ? "Review the highlighted checks before sharing."
         : errors[error.message] || "Unable to preview sharing.";
     } finally {
+      $("review").disabled = !selected?.paired;
+      $("review").textContent = "Review sharing";
       form.removeEventListener("input", invalidate);
       busy = false;
     }

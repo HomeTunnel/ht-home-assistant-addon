@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.2 — Homeview device alerts
+
+- Show only affected devices in the local review. The inventory count stays local. Only reviewed names can accompany reports.
+- Add opt-in low battery reporting across devices, with a configurable threshold that defaults to 20%. A compatible portal is required.
+- Group Homeview settings by purpose and wrap long device and entity names on narrow screens.
+
 ## 2.2.1 — Homeview report recovery
 
 - Allow local review and confirmation when the portal configuration has expired or is unavailable. Keep V2-only checks blocked on confirmed V1 portals.

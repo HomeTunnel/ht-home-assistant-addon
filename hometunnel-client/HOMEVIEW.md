@@ -6,7 +6,7 @@ If the portal owner authorized activation during pairing, confirming the
 local sharing preview activates monitoring. Other homes need approval in
 the portal. A portal pause or deletion takes precedence over local consent.
 
-- **Devices and entities — up to 5 devices** lists available, enabled entities from paired
+- **Individual device checks** (up to five devices) lists available, enabled entities from paired
   devices. Search by device or entity name, then select each entity you want
   to monitor. The form counts distinct Home Assistant device identities. A
   contact and battery on the same device use one slot, and availability and
@@ -20,24 +20,33 @@ the portal. A portal pause or deletion takes precedence over local consent.
   and TCP limits. Existing
   installations keep their setting. Turning it off still lets selected
   entities report their own observations.
-- **Local TCP services — up to 3 services** accepts an explicit private IPv4
+- **Local TCP services** (up to three) accepts an explicit private IPv4
   address and port for each service. The check shows whether the port accepted
   a connection. The portal's 50-check policy still applies to the full selection.
 
 ### Home health
 
-Keep at least one API, entity or TCP check. Under **Home health**, choose whether
-to share backup and OS status and whether to report failed devices. Both boxes
-start checked. Existing users must select **Review sharing** and confirm before
-any new data leaves the add-on. Clearing the failed-device box stops the
-all-device scan after confirmation. Selected checks continue independently.
+Keep at least one API, entity or TCP check. Under **Home Assistant**, choose
+whether to share backup status, OS version and updates. **Alerts across all
+devices** contains two independent switches. Neither uses a device slot.
 
-Open the device name list in the preview. Only failing devices are reported,
-including those outside the five selected slots. A selected device uses a
-shared check label. Other devices use the reviewed Home Assistant name.
-New devices, changed names and filtered labels use a pairing-specific code.
-Review again to match codes and approve new names. Only the local administrator
-sees the full list. A missing or unknown state, an old reading, a closed door
+- **Report failed or unresponsive devices** starts checked for new setups.
+- **Report low batteries across all devices** starts off. Choose a whole
+  percentage from 1 to 100. At the default of 20%, 19.5% qualifies and 20%
+  does not. Only the lowest qualifying percentage per device is shared.
+  A binary low battery warning also qualifies, without inventing a percentage.
+  The threshold stays local. A lack of usable battery readings shows as unknown.
+
+Select **Review sharing**. The scan count stays local. The preview lists
+only current alerts and any checks you selected explicitly. Saving approves
+only the alert names shown in that review. Future alerts use a pairing-specific
+code until you review and approve their names. Renamed and filtered devices
+also use codes. A device with an individual check uses its shared label when
+reviewed. Clearing both alert boxes and saving stops the recurring device scan.
+Individual checks continue independently, including any healthy readings
+explicitly selected.
+
+A missing or unknown state, an old reading, a closed door
 or an ordinary switch being off cannot by itself trigger a failure. A device
 qualifies when its connectivity sensor is off, its problem sensor is on or all
 its usable state readings are unavailable. Disabled entries, services, restored
@@ -226,7 +235,7 @@ PYTHON="$(command -v python)" NODE_PATH="$browser_tools/node_modules" node --tes
 | Owner grant, local consent, pause and deletion | Only the approved grant activates monitoring, paused or deleted homes refuse queued retries |
 | NetBird daemon stopped and portal HTTPS available | Homeview continues reporting while tunnel status separately degrades |
 | Core restart, then Core recovery | HA API becomes unavailable, dependent entity probes pause, and the portal clears incidents after fresh evidence |
-| Sleeping sensor and percentage or binary low battery | Old source timestamp remains visible when supplied, and only the selected battery signal is sent |
+| Sleeping sensor and percentage or binary low battery | Old source timestamp remains visible when supplied, and only selected signals and opted-in low battery alerts are sent |
 | Missing or renamed entity | Configuration needs attention, with no inferred recovery |
 | Local service on the primary wired or Wi-Fi LAN | IPv4 socket is bound to the standard add-on bridge, accepts only the configured host and port, and sends no payload |
 | Outside-LAN, gateway, DNS, Supervisor, or overlay destination | Configuration status and no TCP connection |

@@ -9,11 +9,11 @@ from unittest.mock import AsyncMock, patch
 from test_homeview import FakePortal, IDENTITY, MONITORS, pairing, state
 from test_homeview_v2 import fixture
 from homeview import HomeviewRuntime, Reporter, encode_report
-from homeview_catalog import CatalogError, DEVICE_REGISTRY, ENTITY_REGISTRY
+from homeview_catalog import CatalogError, CORE_STATES, DEVICE_REGISTRY, ENTITY_REGISTRY
 from homeview_checks import Collector, RequestFailure, observation
 from homeview_config import HealthSharing, POLICY, Selection, Settings
 from homeview_health import (
-    backup_summary, collect_health, failure_summary, index_states, os_summary, preview_labels,
+    backup_summary, collect_health, device_snapshot, index_states, os_summary,
 )
 
 DEVICES = [{"id": f"local-{n}", "name": f"Sensor {n}"} for n in range(12)]
@@ -42,9 +42,15 @@ BACKUP_STATES = [state("sensor.renamed", SUCCESS), state("sensor.attempt", ATTEM
 
 
 def selection(system=True, failures=True):
-    approvals, _ = preview_labels(IDENTITY, DEVICES, ())
+    _, approvals = device_snapshot(IDENTITY, (), HealthSharing(system, failures), DEVICES, REGISTRY,
+                                   index_states(STATES), review=True)
     return Selection(IDENTITY.scope, "revision", True, False, MONITORS[:1],
                      health=HealthSharing(system, failures, approvals if failures else ()))
+
+
+def failure_summary(identity, saved, devices, registry, states):
+    snapshot, _ = device_snapshot(identity, saved.monitors, saved.health, devices, registry, states)
+    return snapshot["failedDevices"]
 
 
 class HealthTests(unittest.TestCase):
@@ -112,7 +118,7 @@ class HealthRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "settings"
             runtime = HomeviewRuntime(path, pairing)
-            runtime.catalog.fetch = AsyncMock(return_value=(DEVICES,))
+            runtime.catalog.fetch = AsyncMock(return_value=(DEVICES, REGISTRY, STATES))
             view = runtime.view()
             self.assertTrue(view["reportFailedDevices"])
             self.assertIsNone(runtime.settings.get(IDENTITY).health)
@@ -122,7 +128,7 @@ class HealthRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await runtime.preview("admin", dict(body, reportFailedDevices=bad))
             review = await runtime.preview("admin", body)
-            self.assertIn("Sensor 0", str(review["deviceLabels"]))
+            self.assertIn("Sensor 0", str(review["deviceSnapshot"]))
             self.assertNotIn(IDENTITY.token, str(review))
             self.assertNotIn("192.168.", str(review))
             self.assertIsNone(runtime.settings.get(IDENTITY).health)
@@ -132,7 +138,7 @@ class HealthRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Sensor 0", path.read_text())
             review = await runtime.preview("admin", dict(body, revision=saved.revision, reportFailedDevices=False))
             runtime.confirm("admin", review["preview"])
-            runtime.catalog.fetch.assert_awaited_once_with((DEVICE_REGISTRY,))
+            runtime.catalog.fetch.assert_awaited_once_with((DEVICE_REGISTRY, ENTITY_REGISTRY, CORE_STATES))
             self.assertNotEqual(runtime.view()["revision"], saved.revision)
             runtime.apply({"enabled": False})
             self.assertFalse(HomeviewRuntime(path, pairing).view()["reportFailedDevices"])
@@ -301,3 +307,101 @@ class ReportRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.portal.reports, [body])
         self.assertIsNone(self.reporter.health_issue)
         self.collector.collect_v2.assert_awaited_once()
+
+
+class AlertTests(unittest.IsolatedAsyncioTestCase):
+    async def test_324_devices_review_and_wire_only_expose_affected_devices(self):
+        devices = [{"id": f"dev-{n}", "name": f"Room {n}"} for n in range(324)]
+        registry = [{"id": f"reg-{n}", "device_id": d["id"], "entity_id": f"sensor.level_{n}"}
+                    for n, d in enumerate(devices)]
+        rows = [state(entry["entity_id"], "87") for entry in registry]
+        for index, value in enumerate(("unavailable", "19.5", "20", "0", "NaN", "-1", "101")):
+            rows[index]["state"] = value
+        rows[8]["attributes"]["restored"] = True
+        rows[8]["state"] = "1"
+        rows[9] = state("sensor.level_9", "3", unit="V")
+        for n, entity, value in ((1, "sensor.spare", "8"), (7, "binary_sensor.alarm", "on")):
+            registry.append({"id": f"other-{n}", "device_id": f"dev-{n}", "entity_id": entity})
+            rows.append(state(entity, value))
+        with tempfile.TemporaryDirectory() as root:
+            rt = HomeviewRuntime(Path(root) / "prefs", pairing)
+            rt.catalog.fetch = AsyncMock(return_value=(devices, registry, rows))
+            view = rt.view()
+            self.assertFalse(view["reportLowBatteries"])
+            self.assertEqual(view["batteryThreshold"], 20)
+            body = dict(revision=view["revision"], monitors=[{"kind": "ha_api", "label": "Core"}],
+                        shareSystemHealth=False, reportFailedDevices=True, reportLowBatteries=True, batteryThreshold=20)
+            for bad in (0, 101, True, "20", 1.5, None):
+                with self.assertRaises(ValueError):
+                    await rt.preview("admin", dict(body, batteryThreshold=bad))
+            with self.assertRaises(ValueError):
+                await rt.preview("admin", dict(body, reportLowBatteries=1))
+            review = await rt.preview("admin", body)
+            snapshot = review["deviceSnapshot"]
+            self.assertEqual(snapshot["scanned"], 324)
+            self.assertEqual(snapshot["failedDevices"]["total"], 1)
+            self.assertEqual(snapshot["failedDevices"]["items"][0]["label"], "Room 0")
+            self.assertEqual({i["label"]: i.get("batteryPercent") for i in snapshot["lowBatteries"]["items"]},
+                             {"Room 1": 8, "Room 3": 0, "Room 7": None})
+            self.assertNotIn("Room 2", str(review))
+            rt.confirm("admin", review["preview"])
+            saved = Settings(rt.settings.path).get(IDENTITY)
+            self.assertEqual(len(saved.health.approvals), 4)
+            self.assertTrue(saved.health.batteries)
+            rows[2]["state"] = "1"
+            devices[3]["name"] = "Changed name"
+            rows[0]["state"] = "90"
+            portal = FakePortal()
+            portal.value = fixture("config") | {"homeHealthVersion": 1, "lowBatteryVersion": 1,
+                                                "session": None, "manifestRevision": 0}
+            reporter = Reporter(lambda: 0, jitter=lambda: 0)
+            collector = Collector(None, lambda: "token")
+            with patch("homeview_health.core_lists", AsyncMock(return_value=(devices, registry, rows))), \
+                    patch("homeview_checks.request_json", AsyncMock(return_value={"message": "API running."})):
+                await reporter.step(saved, IDENTITY, portal, collector, lambda: True, lambda: None)
+            self.assertEqual(len(json.loads(portal.manifests[-1])["monitors"]), 1)
+            wire = json.loads(portal.reports[-1])["homeHealth"]
+            self.assertEqual(wire["failedDevices"]["total"], 0)
+            self.assertEqual(wire["lowBatteries"]["total"], 4)
+            self.assertEqual({i.get("label") for i in wire["lowBatteries"]["items"]}, {"Room 1", "Room 7", None})
+            for private in ("Room 0", "Room 2", "Changed name", "scanned", "threshold", "dev-", "reg-", "sensor."):
+                self.assertNotIn(private, str(wire))
+
+    async def test_battery_only_requires_capability_and_drops_pending_bytes_on_downgrade(self):
+        saved = replace(selection(), health=HealthSharing(False, False, batteries=True, threshold=30))
+        portal = FakePortal()
+        portal.value = fixture("config") | {"homeHealthVersion": 1, "session": None, "manifestRevision": 0}
+        now = [0]
+        reporter = Reporter(lambda: now[0], jitter=lambda: 0)
+        collector = Collector(None, lambda: "token")
+        collector.collect_v2 = AsyncMock(return_value=([observation(MONITORS[0], "responding")], None))
+        async def step(capability):
+            portal.value["lowBatteryVersion"] = capability
+            await reporter.step(saved, IDENTITY, portal, collector, lambda: True, lambda: None)
+            now[0] += 61
+            return json.loads(portal.reports[-1])["homeHealth"]
+        entry = {**REGISTRY[0], "entity_id": "sensor.test"}
+        with patch("homeview_health.core_lists", AsyncMock(return_value=(
+                DEVICES, [entry], [state("sensor.test", "25")]))) as read:
+            self.assertNotIn("lowBatteries", await step(True))
+            read.assert_not_awaited()
+            portal.lose_report_ack = True
+            alerts = await step(1)
+            self.assertIsNone(alerts["failedDevices"])
+            self.assertEqual(alerts["lowBatteries"]["items"][0]["batteryPercent"], 25)
+            self.assertNotIn("lowBatteries", await step(None))
+            self.assertEqual(read.await_count, 1)
+
+    def test_unknown_and_truncated_battery_reports_do_not_imply_recovery(self):
+        sharing = HealthSharing.read({"system": False, "failures": False, "approvals": []})
+        self.assertFalse(sharing.batteries)
+        report, _ = device_snapshot(IDENTITY, (), replace(sharing, batteries=True), DEVICES, REGISTRY, {})
+        self.assertEqual(report["lowBatteries"], {"status": "unknown", "total": None, "items": []})
+        health = {key: {"status": "complete", "total": 1000,
+                        "items": [{"id": f"{n:032x}", "label": "Room", **extra} for n in range(1000)]}
+                  for key, extra in (("failedDevices", {"reason": "problem"}), ("lowBatteries", {"batteryPercent": 1}))}
+        body = encode_report({"homeHealth": health})
+        self.assertLessEqual(len(body), POLICY["maxBodyBytes"])
+        for section in json.loads(body)["homeHealth"].values():
+            self.assertEqual((section["status"], section["total"]), ("truncated", 1000))
+            self.assertTrue(0 < len(section["items"]) < 1000)
