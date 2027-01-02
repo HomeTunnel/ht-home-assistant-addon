@@ -279,6 +279,8 @@ class HealthSharing:
     system: bool
     failures: bool
     approvals: tuple[str, ...] = field(default=(), repr=False)
+    batteries: bool = False
+    threshold: int = 20
 
     @classmethod
     def read(cls, value):
@@ -291,7 +293,10 @@ class HealthSharing:
         if (not isinstance(approvals, list) or len(approvals) > MAX_ENTRIES
                 or any(not isinstance(a, str) or not re.fullmatch(r"[a-f0-9]{32}", a) for a in approvals)):
             raise ValueError("invalid_settings")
-        return cls(value["system"], value["failures"], tuple(approvals))
+        batteries, threshold = value.get("batteries", False), value.get("threshold", 20)
+        if type(batteries) is not bool or type(threshold) is not int or not 1 <= threshold <= 100:
+            raise ValueError("invalid_settings")
+        return cls(value["system"], value["failures"], tuple(approvals), batteries, threshold)
 
 
 @dataclass(frozen=True)

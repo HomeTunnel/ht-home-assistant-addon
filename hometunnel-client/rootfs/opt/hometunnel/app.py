@@ -4695,7 +4695,11 @@ def persist_netbird_agent_status(status: Dict[str, Any]) -> Dict[str, Any]:
     caller's pre-discovery state.
     """
     latest_state = read_json_file(STATE_PATH, default_state())
-    if bool(latest_state.get("agent_running")) is True and dict(latest_state.get("netbird") or {}) == status:
+    if status.get("connected") is True and latest_state.get("last_error") == "netbird_daemon_failed:daemon_ready_timeout":
+        # The daemon has recovered. Do not carry its startup error into the
+        # next heartbeat summary or clear independent portal/route errors.
+        latest_state["last_error"] = None
+    elif bool(latest_state.get("agent_running")) is True and dict(latest_state.get("netbird") or {}) == status:
         LOG.debug('netbird_agent_state_persistence_skipped_unchanged')
         return latest_state
     latest_state["agent_running"] = True
@@ -6805,7 +6809,7 @@ async def api_homeview_apply(request: Request) -> JSONResponse:
 @app.get("/homeview.js")
 def homeview_js() -> Response:
     script = Path(__file__).with_name("homeview.js").read_text(encoding="utf-8")
-    return Response(content=script, media_type="application/javascript")
+    return Response(content=script, media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -6912,14 +6916,54 @@ def index() -> str:
         0%, 100% { opacity: 0.35; }
         50% { opacity: 1; }
       }
-      #homeview fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px; min-width: 0; }
-      #homeview label { display: inline-flex; flex-direction: column; gap: 4px; margin: 4px 8px 8px 0; max-width: 100%; }
-      #homeview [hidden] { display: none; }
-      #homeview input, #homeview select { font: inherit; max-width: 100%; }
-      #homeview-preview, #homeview-picker { margin-top: 12px; }
-      #homeview input[type="checkbox"] { width: auto; }
-      #homeview select { min-width: 0; width: 100%; }
-      .homeview-item { border-bottom: 1px solid var(--line); padding: 8px 0; margin-bottom: 8px; }
+      .card { overflow-wrap: anywhere; }
+      .actions > *, .brand > *, dd { min-width: 0; max-width: 100%; }
+      #homeview *, #homeview *::before, #homeview *::after { box-sizing: border-box; min-width: 0; }
+      #homeview [hidden], #homeview p:empty { display: none; }
+      #homeview summary { color: var(--accent-alt); padding: 4px 0; }
+      #homeview fieldset {
+        border: 1px solid var(--line); border-radius: 12px; margin: 16px 0;
+        padding: 12px 16px 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;
+      }
+      #homeview legend { font-weight: 700; padding: 0 6px; max-width: 100%; }
+      #homeview fieldset p { margin: 0; }
+      #homeview label { display: grid; gap: 5px; font-size: 15px; line-height: 1.4; }
+      #homeview label:has(input[type="checkbox"]) { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+      #homeview input, #homeview select {
+        width: 100%; max-width: 100%; border: 1px solid #a9bcb1; border-radius: 7px;
+        padding: 8px 10px; font: inherit; background: white; color: var(--ink); text-overflow: ellipsis;
+      }
+      #homeview input:disabled { background: var(--bg); color: var(--muted); }
+      #homeview input[type="checkbox"] { order: -1; width: 18px; height: 18px; flex: none; margin: 2px 0; accent-color: var(--accent-alt); }
+      #homeview input[type="number"] { width: 8em; max-width: 100%; }
+      #homeview fieldset > button, #homeview-ha-label-row { justify-self: start; max-width: 100%; }
+      #homeview-ha-label-row, #homeview-threshold-row { margin-left: 28px; }
+      #homeview-preview, #homeview-picker { background: #f3f8f5; border-radius: 12px; padding: 14px; }
+      #homeview-preview { margin-top: 14px; }
+      #homeview-preview h3 { margin-top: 0; color: var(--accent); }
+      #homeview-preview ul { padding-left: 20px; }
+      #homeview-preview li { margin: 6px 0; }
+      #homeview-preview li ul { max-height: 16rem; overflow: auto; }
+      #homeview-picker { display: grid; gap: 12px; }
+      #homeview button { max-width: 100%; white-space: normal; }
+      #homeview button.secondary { background: white; color: var(--accent-alt); border: 1px solid #a9bcb1; }
+      #homeview button:hover:enabled { box-shadow: 0 0 0 2px #c4dacf; }
+      #homeview :focus-visible { outline: 3px solid #087a70; outline-offset: 2px; }
+      #homeview [role="alert"] { color: #91330c; }
+      .homeview-item {
+        border-top: 1px solid var(--line); padding: 12px 0; display: grid;
+        grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px;
+      }
+      .homeview-item > div { font-weight: 600; }
+      .homeview-item > label, .homeview-item > p { grid-column: 1 / -1; }
+      .homeview-item button { padding: 7px 12px; }
+      @media (max-width: 480px) {
+        main { padding: 12px 8px; }
+        .card { padding: 14px; }
+        #homeview fieldset { padding: 12px; }
+        #homeview label { font-size: 16px; }
+        .brand h1 { font-size: 26px; }
+      }
       @media (max-width: 700px) {
         dl { grid-template-columns: 1fr; }
         .code { font-size: 26px; }
@@ -6984,19 +7028,25 @@ def index() -> str:
           <p class="muted" id="homeview-portal-help"></p>
           <form id="homeview-form">
             <fieldset>
-              <legend>Home Assistant API</legend>
-              <label><span><input id="homeview-ha" type="checkbox"> Check whether the Home Assistant API responds</span></label>
+              <legend>Home Assistant</legend>
+              <label><input id="homeview-ha" type="checkbox">Check whether the Home Assistant API responds</label>
               <label id="homeview-ha-label-row">Shared label <input id="homeview-ha-label" maxlength="64"></label>
+              <label><input id="homeview-system" type="checkbox" checked>Share backup status, OS version and updates</label>
             </fieldset>
             <fieldset>
-              <legend>Home health</legend>
-              <label><span><input id="homeview-system" type="checkbox" checked> Share backup status and Home Assistant OS version and updates</span></label>
-              <label><span><input id="homeview-failures" type="checkbox" checked> Report failed or unresponsive devices, including devices I haven’t selected</span></label>
-              <p class="muted">Only devices with a failure signal appear in this report. You can review their shared names before saving. These devices don’t use monitoring slots.</p>
+              <legend>Alerts across all devices</legend>
+              <p class="muted">Homeview scans locally. Only affected devices are shared here, even outside your five selected devices.</p>
+              <label><input id="homeview-failures" type="checkbox" checked>Report failed or unresponsive devices</label>
+              <label><input id="homeview-batteries" type="checkbox">Report low batteries across all devices</label>
+              <label id="homeview-threshold-row" hidden>Report below (%)
+                <input id="homeview-threshold" type="number" min="1" max="100" step="1" value="20" required disabled>
+                <span class="muted">Sensors with only a low battery warning are included when active.</span>
+              </label>
               <p id="homeview-health-help" class="muted" role="status"></p>
             </fieldset>
             <fieldset>
-              <legend>Devices and entities — up to 5 devices</legend>
+              <legend>Individual device checks</legend>
+              <p class="muted">These checks also share healthy readings. Add an entity, then choose which values to share.</p>
               <p id="homeview-device-count" class="muted" aria-live="polite"></p>
               <p id="homeview-legacy-devices" class="muted" hidden>Each saved entity without a verified device identity counts as one device. To group it with its device, remove it and select it again from the picker.</p>
               <div id="homeview-entities"></div>
@@ -7013,7 +7063,7 @@ def index() -> str:
               </div>
             </fieldset>
             <fieldset>
-              <legend>Local TCP services — up to 3 services</legend>
+              <legend>Local TCP services (optional)</legend>
               <p id="homeview-tcp-count" class="muted" aria-live="polite"></p>
               <div id="homeview-services"></div>
               <button id="homeview-add-tcp" type="button" class="secondary" disabled>Add TCP service</button>
@@ -7025,9 +7075,8 @@ def index() -> str:
             <p class="muted">Choose at least one API, entity or TCP check to enable monitoring.</p>
           </form>
           <div id="homeview-preview" hidden>
-            <h3>What HomeTunnel receives</h3>
-            <p class="muted">Home owners see the labels and readings below, along with the source and check times.
-              Reports also include opaque IDs so HomeTunnel can group and order checks.</p>
+            <h3>Review before sharing</h3>
+            <p class="muted">Owners see selected checks, their labels and times. Alerts include a device code and the names you approve below. New or renamed devices use codes until reviewed.</p>
             <ul id="homeview-shared"></ul>
             <button type="button" id="homeview-apply">Enable and share these checks</button>
           </div>

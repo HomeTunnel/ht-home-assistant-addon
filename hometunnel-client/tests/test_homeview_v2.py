@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 from test_homeview import FakePortal, IDENTITY, MONITORS, T, pairing, state
 from homeview import HomeviewRuntime, Reporter, ReviewError, parse_config
 from homeview_catalog import Catalog, CatalogError, is_core_admin
-from homeview_checks import Collector, RequestFailure, entity_observation, stamp
+from homeview_checks import Collector, RequestFailure, entity_observation, observation, stamp
 from homeview_config import Settings, contains_network_address, monitor_usage, parse_monitors
 
 
@@ -484,12 +484,78 @@ class SettingsAndProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stored.monitors[1].manifest(2)["entityGroupId"], "door")
             self.assertIsNone(stored.activation_generation)
             self.assertEqual(json.loads(file.read_text()), legacy)
+            runtime.reporter.key = (IDENTITY, stored.revision)
+            runtime.reporter.accept_config(await FakePortal().config())
             with self.assertRaisesRegex(ValueError, "v2_required"):
                 await runtime.preview("admin", {"revision": "v1-save", "monitors": [
                     {"kind": "tcp_service", "label": "Camera", "ip": "192.168.1.23", "port": 443}
                 ]})
             with self.assertRaisesRegex(ValueError, "no_checks"):
                 await runtime.preview("admin", {"revision": "v1-save", "monitors": []})
+
+    async def test_config_503_allows_local_contact_review_without_inheriting_an_expired_grant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = HomeviewRuntime(Path(directory) / "homeview.json", pairing)
+            runtime.catalog = Catalog(AsyncMock(return_value=(DEVICES, REGISTRY, STATES)))
+            now = [0]
+            reporter = runtime.reporter = Reporter(lambda: now[0], jitter=lambda: 0)
+            initial = runtime.view()
+            reporter.key = (IDENTITY, initial["revision"])
+            reporter.accept_config(parse_config(fixture("configBeforeActivation")))
+            now[0] = 61
+            key = (await runtime.discover("binary_sensor.front", 0))["items"][0]["key"]
+            review = await runtime.preview("admin", {"revision": initial["revision"], "monitors": [
+                {"kind": "ha_api", "label": "Core"},
+                {"kind": "entity_contact", "label": "Test contact", "key": key},
+            ]})
+            self.assertTrue(review["portalPending"])
+            runtime.confirm("admin", review["preview"])
+            saved = runtime.settings.get(IDENTITY)
+            self.assertIsNone(saved.activation_generation)
+            portal, collector = FakePortal(), AsyncMock()
+            portal.activate = AsyncMock()
+
+            async def step():
+                await reporter.step(saved, IDENTITY, portal, collector, lambda: True, lambda: None)
+
+            with patch.object(portal, "config", AsyncMock(side_effect=RequestFailure(503))):
+                await step()
+            self.assertEqual(runtime.view()["requestError"]["status"], 503)
+            self.assertEqual(runtime.view()["requestError"]["phase"], "config")
+            self.assertIsNone(runtime.view()["protocol"])
+            now[0] += 3
+            await step()
+            self.assertEqual(runtime.view()["status"], "v2_required")
+            portal.value = fixture("configBeforeActivation")
+            now[0] += 61
+            await step()
+            portal.activate.assert_not_awaited()
+            collector.collect_v2.assert_not_awaited()
+            collector.collect.assert_not_awaited()
+            self.assertEqual((portal.manifests, portal.reports), ([], []))
+            portal.value = fixture("config") | {"session": None, "manifestRevision": 0}
+            now[0] += 61
+            collector.collect_v2.return_value = ([observation(saved.monitors[0], "responding"),
+                                                  observation(saved.monitors[1], "closed")], None)
+            await step()
+            self.assertEqual(runtime.view()["status"], "reporting")
+            self.assertEqual(len(portal.reports), 1)
+
+    async def test_contact_confirmation_rechecks_v1_after_offline_preview(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = HomeviewRuntime(Path(directory) / "homeview.json", pairing)
+            runtime.catalog = Catalog(AsyncMock(return_value=(DEVICES, REGISTRY, STATES)))
+            initial = runtime.view()
+            key = (await runtime.discover("binary_sensor.front", 0))["items"][0]["key"]
+            review = await runtime.preview("admin", {"revision": initial["revision"], "monitors": [
+                {"kind": "entity_contact", "label": "Test contact", "key": key},
+            ]})
+            runtime.reporter.key = (IDENTITY, initial["revision"])
+            runtime.reporter.accept_config(await FakePortal().config())
+            with self.assertRaisesRegex(ValueError, "v2_required"):
+                runtime.confirm("admin", review["preview"])
+            self.assertFalse(runtime.view()["enabled"])
+            self.assertEqual(runtime.view()["revision"], initial["revision"])
 
     async def test_v2_activation_400_remains_retryable_with_exact_payloads(self):
         portal = FakePortal()

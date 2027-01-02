@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import random
 import threading
@@ -9,9 +10,9 @@ import time
 
 import httpx
 
-from homeview_catalog import Catalog, DEVICE_REGISTRY
+from homeview_catalog import Catalog, CORE_STATES, DEVICE_REGISTRY, ENTITY_REGISTRY
 from homeview_checks import Collector, RequestFailure, parse_time, request_json, stamp
-from homeview_health import collect_health, preview_labels, supports_health
+from homeview_health import collect_health, device_snapshot, index_states, supports_batteries, supports_health
 from homeview_config import (
     HealthSharing, Identity, KINDS, MAX_DEVICES, MAX_TCP_SERVICES, POLICY, Settings,
     exceeded_limit, is_id, monitor_usage, new_id, parse_monitors,
@@ -20,6 +21,8 @@ from homeview_config import (
 MAX_REVISION = 2147483647
 MAX_SEQUENCE = 9007199254740990
 PREVIEW_TTL = 120
+HEALTH_RETRY_SECONDS = 300
+HEALTH_TIMEOUT = 15
 
 
 class ReviewError(ValueError):
@@ -32,23 +35,38 @@ def integer(value, low, high):
     return type(value) is int and low <= value <= high
 
 
+def requires_v2(monitors):
+    return not any(m.kind == "ha_api" for m in monitors) or any(m.kind not in KINDS for m in monitors)
+
+
 def encode(payload):
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def encode_report(report):
-    # Preserve the ordinary monitor report and the total when failures exceed the wire limit.
-    failures = report.get("homeHealth", {}).get("failedDevices")
-    if failures and failures["items"]:
-        items = failures["items"]
-        failures["items"] = []
-        remaining = POLICY["maxBodyBytes"] - len(encode(report)) - 1  # complete -> truncated
-        for item in items:
-            remaining -= len(encode(item)) + bool(failures["items"])
-            if remaining < 0:
-                failures["status"] = "truncated"
-                break
-            failures["items"].append(item)
+    # Alternate lists so a large failure snapshot cannot starve battery alerts.
+    health = report.get("homeHealth", {})
+    queues = []
+    for key in ("failedDevices", "lowBatteries"):
+        section = health.get(key)
+        if section and section["items"]:
+            queues.append((section, iter(section["items"])))
+            section["items"] = []
+    remaining = POLICY["maxBodyBytes"] - len(encode(report)) - len(queues)  # complete -> truncated
+    while queues:
+        active = []
+        for section, items in queues:
+            item = next(items, None)
+            if item is None:
+                continue
+            size = len(encode(item)) + bool(section["items"])
+            if size > remaining:
+                section["status"] = "truncated"
+            else:
+                remaining -= size
+                section["items"].append(item)
+                active.append((section, items))
+        queues = active
     return encode(report)
 
 
@@ -56,23 +74,23 @@ def parse_config(data):
     if (type(data.get("schemaVersion")) is not int or data["schemaVersion"] not in (1, 2)
             or type(data.get("enabled")) is not bool or data.get("policy") != POLICY
             or not integer(data.get("manifestRevision"), 0, MAX_REVISION)):
-        raise RequestFailure()
+        raise RequestFailure(invalid_response=True)
     session, generation = data.get("session"), data.get("consentGeneration")
     if data["enabled"] and not is_id(generation):
-        raise RequestFailure()
+        raise RequestFailure(invalid_response=True)
     if not data["enabled"] and (session is not None or generation is not None):
-        raise RequestFailure()
+        raise RequestFailure(invalid_response=True)
     if session is not None and (
             not isinstance(session, dict) or not is_id(session.get("id")) or not is_id(session.get("bootId"))
             or not integer(session.get("nextSequence"), 1, MAX_SEQUENCE + 1) or data["manifestRevision"] == 0):
-        raise RequestFailure()
+        raise RequestFailure(invalid_response=True)
     if data["schemaVersion"] == 2:
         decision, activation = data.get("decision"), data.get("activationGeneration")
         if (decision not in ("never_enabled", "active", "paused", "deleted", "owner_confirmation_required")
                 or data["enabled"] != (decision == "active")
                 or "activationGeneration" not in data
                 or (activation is not None and (not is_id(activation) or decision != "never_enabled"))):
-            raise RequestFailure()
+            raise RequestFailure(invalid_response=True)
     return data
 
 
@@ -110,8 +128,10 @@ class Portal:
 
     async def report(self, body):
         data = await self.mutation("POST", "reports", body)
-        if not parse_time(data.get("receivedAt")) or type(data.get("duplicate")) is not bool:
-            raise RequestFailure()
+        received = parse_time(data.get("receivedAt"))
+        if not received or type(data.get("duplicate")) is not bool:
+            raise RequestFailure(invalid_response=True)
+        return stamp(received)
 
 
 class Reporter:
@@ -135,6 +155,10 @@ class Reporter:
         self.manifest_pending = None
         self.report_pending = None
         self.manifest_rejected = False
+        self.last_receipt = None
+        self.request_error = None
+        self.health_retry_at = 0
+        self.health_issue = None
         self.failures = 0
 
     def invalidate_reporting(self):
@@ -144,7 +168,8 @@ class Reporter:
     def accept_config(self, config):
         if self.config and self.config["schemaVersion"] != config["schemaVersion"]:
             self.registered = self.manifest_pending = self.report_pending = None
-        if self.report_pending and supports_health(self.config) and not supports_health(config):
+        if self.report_pending and ((supports_health(self.config) and not supports_health(config))
+                                    or (supports_batteries(self.config) and not supports_batteries(config))):
             self.next_sequence = max(self.next_sequence, self.report_pending[1] + 1)
             self.report_pending = None
         self.config = config
@@ -242,6 +267,7 @@ class Reporter:
             self.status = review
         if self.clock() < self.next_attempt:
             return
+        phase = "config"
         try:
             if self.clock() >= self.next_config or self.config is None:
                 config = await portal.config()
@@ -264,6 +290,7 @@ class Reporter:
             if (version == 2 and selection.enabled and not self.config["enabled"] and activation
                     and activation == getattr(selection, "activation_generation", None) and current()):
                 # The local selection revision is a persisted idempotency key.
+                phase = "activation"
                 answer = await portal.activate(encode({
                     "schemaVersion": 2, "requestId": selection.revision, "activationGeneration": activation,
                 }))
@@ -276,12 +303,12 @@ class Reporter:
                 if not selection.enabled:
                     acknowledge_disable()
                 return
-            if selection.enabled and version == 1 and (not any(m.kind == "ha_api" for m in selection.monitors)
-                    or any(m.kind not in KINDS for m in selection.monitors)):
+            if selection.enabled and version == 1 and requires_v2(selection.monitors):
                 self.status = "v2_required"
                 return
             if not self.registered or self.next_sequence > MAX_SEQUENCE:
                 self.status = "waiting_portal"
+                phase = "registration"
                 if not await self.register(portal, selection, current):
                     return
                 if not selection.enabled:
@@ -302,6 +329,7 @@ class Reporter:
             if not pending:
                 if self.clock() < self.next_sample:
                     return
+                phase = "collection"
                 started = self.clock()
                 try:
                     collect = collector.collect_v2 if version == 2 else collector.collect
@@ -312,12 +340,23 @@ class Reporter:
                     return
                 observations, evidence = snapshot if version == 2 else (snapshot, None)
                 health = None
-                if supports_health(self.config) and getattr(selection, "health", None):
+                if not supports_health(self.config):
+                    self.health_issue = None
+                    self.health_retry_at = 0
+                elif getattr(selection, "health", None) and self.clock() >= self.health_retry_at:
+                    # Optional enrichment must not starve the selected checks. Leave
+                    # enough time to send their observations within the 60s window.
+                    budget = min(HEALTH_TIMEOUT, started + 58 - self.clock(), self.lease - self.clock())
                     try:
-                        health = await asyncio.wait_for(collect_health(collector, identity, selection, allowed),
-                                                        max(0, self.lease - self.clock()))
-                    except asyncio.TimeoutError:
-                        return
+                        shared = selection
+                        if selection.health.batteries and not supports_batteries(self.config):
+                            shared = replace(selection, health=replace(selection.health, batteries=False))
+                        health = await asyncio.wait_for(collect_health(collector, identity, shared, allowed), budget)
+                        self.health_issue = None
+                    except Exception:
+                        # Never expose exception text or partially collected data.
+                        # Cancellation still propagates on stop or a consent change.
+                        self.health_issue = "collection"
                     if not allowed():
                         return
                 observed_at = self.wall()
@@ -337,13 +376,35 @@ class Reporter:
                 self.report_pending = pending = (started, self.next_sequence, body)
                 self.next_sample = started + POLICY["reportIntervalSeconds"] + self.jitter()
             if allowed():
-                await portal.report(pending[2])
+                phase = "report"
+                try:
+                    receipt = await portal.report(pending[2])
+                except RequestFailure as error:
+                    if (error.status in (400, 413) and current() and "homeHealth" in json.loads(pending[2])):
+                        # Only an explicit payload rejection permits a reduced report.
+                        # Re-check consent and collect fresh evidence under a new
+                        # sequence. Ambiguous writes continue to retry identical bytes.
+                        self.health_retry_at = self.clock() + HEALTH_RETRY_SECONDS
+                        self.health_issue = "rejected"
+                        self.next_sequence = max(self.next_sequence, pending[1] + 1)
+                        self.report_pending = None
+                        self.next_config = self.next_sample = 0
+                    raise
+                if not current():
+                    return
+                self.last_receipt = receipt
+                self.request_error = None
                 self.next_sequence = max(pending[1] + 1, self.next_sequence)
                 self.report_pending = None
                 self.status = "reporting"
             self.failures = 0
         except RequestFailure as error:
             if current():
+                self.request_error = {
+                    "phase": phase,
+                    "status": error.status if integer(error.status, 100, 599) else None,
+                    "invalidResponse": error.invalid_response,
+                }
                 self.handle_failure(error)
                 if review:
                     self.status = review
@@ -392,11 +453,19 @@ class HomeviewRuntime:
                 status = "review_settings"
         config = self.portal_config(identity)
         health = selection.health if selection else None
+        reporter = self.reporter
+        active = bool(selection and selection.enabled and reporter.key == (identity, selection.revision))
         return {
+            "lastReportReceivedAt": reporter.last_receipt if active else None,
+            "requestError": reporter.request_error if active and status == "waiting_portal" else None,
+            "homeHealthIssue": reporter.health_issue if active and status == "reporting" else None,
             "homeHealthSupported": supports_health(config),
             "homeHealthReviewed": health is not None,
             "shareSystemHealth": health.system if health else True,
             "reportFailedDevices": health.failures if health else True,
+            "reportLowBatteries": health.batteries if health else False,
+            "batteryThreshold": health.threshold if health else 20,
+            "lowBatterySupported": supports_batteries(config),
             "protocol": config["schemaVersion"] if config else None,
             "activationAvailable": bool(config and config.get("activationGeneration")),
             "maxMonitors": POLICY["maxMonitors"],
@@ -433,11 +502,14 @@ class HomeviewRuntime:
         if not identity or not current or body.get("revision") != current.revision:
             raise ValueError("selection_changed")
         health = None
-        names = []
-        if set(body) == {"revision", "monitors", "shareSystemHealth", "reportFailedDevices"}:
-            if type(body["shareSystemHealth"]) is not bool or type(body["reportFailedDevices"]) is not bool:
+        snapshot = {}
+        legacy = {"revision", "monitors", "shareSystemHealth", "reportFailedDevices"}
+        if set(body) in (legacy, legacy | {"reportLowBatteries", "batteryThreshold"}):
+            switches = (body["shareSystemHealth"], body["reportFailedDevices"], body.get("reportLowBatteries", False))
+            threshold = body.get("batteryThreshold", 20)
+            if any(type(value) is not bool for value in switches) or not integer(threshold, 1, 100):
                 raise ValueError("invalid_settings")
-            health = HealthSharing(body["shareSystemHealth"], body["reportFailedDevices"])
+            health = HealthSharing(switches[0], switches[1], batteries=switches[2], threshold=threshold)
         elif set(body) != {"revision", "monitors"}:
             raise ValueError("invalid_settings")
         if not isinstance(body["monitors"], list):
@@ -457,10 +529,15 @@ class HomeviewRuntime:
             if not is_id(row.get("key", row.get("saved"))):
                 raise ValueError("invalid_settings")
         inventory = {}
+        scan = None
+        if health and (health.failures or health.batteries):
+            scan = await self.catalog.fetch((DEVICE_REGISTRY, ENTITY_REGISTRY, CORE_STATES))
         if any("key" in row and row["kind"] not in ("ha_api", "tcp_service") for row in draft):
-            inventory = await self.catalog.inventory(identity.scope)
-            if epoch != self.epoch or self.identity() != identity:
-                raise ValueError("selection_changed")
+            # Keep label suggestions and current alerts on the same Core snapshot.
+            inventory = (self.catalog.build(identity.scope, *scan) if scan is not None
+                         else await self.catalog.inventory(identity.scope))
+        if epoch != self.epoch or self.identity() != identity:
+            raise ValueError("selection_changed")
 
         saved = {m.id: m for m in current.monitors}
         rows = []
@@ -505,14 +582,16 @@ class HomeviewRuntime:
         limit = exceeded_limit(monitor_usage(monitors))
         if limit:
             raise ValueError(limit)
+        if scan is not None:
+            devices, registry, states = scan
+            snapshot, approvals = device_snapshot(identity, monitors, health, devices, registry, index_states(states),
+                                                  review=True)
+            health = replace(health, approvals=approvals)
+        # An expired or unavailable config says nothing about the portal version.
+        # Local approval cannot grant activation or a reporting lease by itself.
         config = self.portal_config(identity)
-        v1_compatible = any(m.kind == "ha_api" for m in monitors) and all(m.kind in KINDS for m in monitors)
-        if not v1_compatible and (not config or config["schemaVersion"] != 2):
+        if config and config["schemaVersion"] == 1 and requires_v2(monitors):
             raise ValueError("v2_required")
-        if health and health.failures:
-            devices, = await self.catalog.fetch((DEVICE_REGISTRY,))
-            approvals, names = preview_labels(identity, devices, monitors)
-            health = HealthSharing(health.system, True, approvals)
         token = new_id()
         activation = config.get("activationGeneration") if config else None
         with self.lock:
@@ -522,7 +601,8 @@ class HomeviewRuntime:
             if len(self.previews) >= 8:
                 self.previews.pop(next(iter(self.previews)))
             self.previews[token] = (self.clock() + PREVIEW_TTL, user, identity, current.revision, monitors, activation, health)
-        return {"preview": token, "deviceLabels": names, "monitors": [
+        return {"preview": token, "portalPending": config is None, "deviceSnapshot": snapshot,
+                "lowBatterySupported": supports_batteries(config), "monitors": [
             {key: value for key, value in m.manifest().items() if key != "id"} for m in monitors
         ]}
 
@@ -537,6 +617,9 @@ class HomeviewRuntime:
             if deadline <= self.clock():
                 current = self.settings.get(identity)
                 raise ValueError("confirmation_expired" if current and current.revision == revision else "selection_changed")
+            config = self.portal_config(identity)
+            if config and config["schemaVersion"] == 1 and requires_v2(monitors):
+                raise ValueError("v2_required")
             self.settings.commit(identity, revision, monitors, activation, health)
             self.epoch += 1
             self.previews.clear()
@@ -591,7 +674,7 @@ class HomeviewRuntime:
             try:
                 asyncio.run(self._loop())
             except Exception:
-                self.reporter.status = "waiting_portal"
+                self.reporter.status = "collector_error"
                 self.stop_event.wait(5)
 
     async def _loop(self):

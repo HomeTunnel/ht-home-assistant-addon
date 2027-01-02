@@ -10,7 +10,7 @@ from starlette.responses import Response
 
 from integration_runtime import app
 from homeview import HomeviewRuntime, parse_config
-from homeview_catalog import CatalogError, DEVICE_REGISTRY
+from homeview_catalog import CatalogError
 from test_homeview import pairing
 from test_homeview_v2 import fixture
 
@@ -35,18 +35,19 @@ def main():
     control = {"time": 0, "down": False, "reads": 0}
 
     async def fetch(commands):
-        if commands != (DEVICE_REGISTRY,):
-            control["reads"] += 1
+        control["reads"] += 1
         if control["down"]:
             raise CatalogError("core_unavailable")
-        if commands == (DEVICE_REGISTRY,):
-            return (devices,)
         return devices, registry, states
 
     @app.app.post("/_test/homeview")
     async def control_fixture(change: dict):
         control["time"] += change.get("advance", 0)
         control["down"] = change.get("down", control["down"])
+        if change.get("alerts"):
+            states[1]["state"] = "12"
+            states[-1]["state"] = "unavailable"
+            states[-2]["state"] = "unavailable"
         if "name" in change:
             devices[0]["name"] = change["name"]
         if "savedLabel" in change:
@@ -55,6 +56,8 @@ def main():
             monitor = next(row for row in settings["monitors"] if row.get("entity") == "binary_sensor.contact")
             monitor["label"] = change["savedLabel"]
             path.write_text(json.dumps(settings), encoding="utf-8")
+        if change.get("expireConfig"):
+            runtime.reporter.next_config = 0
         if change.get("repair"):
             paired.update(home_id="new-home", binding={"binding_id": "new-binding"})
         return control

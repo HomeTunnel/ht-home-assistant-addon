@@ -61,7 +61,7 @@ async function withPicker(exercise) {
       await add.click();
     };
     await reopen();
-    await exercise({ id, button, rows, row, customize, label, review, add, reopen, select, search, addEntity, control });
+    await exercise({ page, id, button, rows, row, customize, label, review, add, reopen, select, search, addEntity, control });
     assert.deepEqual(pageErrors, []);
   } finally {
     await browser?.close();
@@ -154,12 +154,12 @@ pickerTest("the ingress picker keeps selections across inventory and confirmatio
     assert.ok(ownerLabels.includes("Utility switch · Available, unavailable or unknown"));
     assert.ok(ownerLabels.includes("Local service 1 · Local TCP reachability"));
     assert.ok(ownerLabels.every((line) => !line.includes("Home Assistant API")));
-    assert.equal((await control()).reads, 3);
+    assert.equal((await control()).reads, 4);
 
     // Refresh only the catalog, then let the original confirmation expire.
     await control({ advance: 90 });
     await search("binary_sensor.contact");
-    assert.equal((await control({ advance: 31 })).reads, 4);
+    assert.equal((await control({ advance: 31 })).reads, 5);
     await id("apply").click();
     await expect(id("error")).toContainText("confirmation expired");
     await expect(label(battery)).toHaveValue("Entry battery");
@@ -277,14 +277,18 @@ pickerTest("reactivating an inactive entity follows the device cap immediately",
 });
 
 pickerTest("home health defaults on, previews only safe names and remembers an opt-out",
-  async ({ id, button, review, reopen }) => {
+  async ({ id, button, review, reopen, control }) => {
+    await control({ alerts: true });
     await expect(id("failures")).toBeChecked();
     await expect(id("system")).toBeChecked();
     await expect(id("device-count")).toHaveText("0 of 5 devices selected");
     await review.click();
     await expect(id("preview")).toBeVisible();
-    await id("shared").locator("summary").click();
-    await expect(id("shared")).toContainText("Entry sensor");
+    await expect(id("shared")).toContainText("Scanned locally · 6 devices");
+    await expect(id("shared")).toContainText("Failed devices · 2");
+    await expect(id("shared")).toContainText("Room 5");
+    await expect(id("shared")).not.toContainText("Room 2");
+    await expect(id("shared")).not.toContainText("Entry sensor");
     await expect(id("shared")).toContainText("Code only");
     await expect(id("shared")).not.toContainText("router.local");
     await id("failures").uncheck();
@@ -298,3 +302,57 @@ pickerTest("home health defaults on, previews only safe names and remembers an o
     await expect(id("failures")).not.toBeChecked();
     await expect(id("system")).toBeChecked();
 });
+
+pickerTest("a saved contact stays reviewable when the portal config expires",
+  async ({ id, button, row, review, addEntity, control, reopen }) => {
+    await button("Find an entity").click();
+    await addEntity("binary_sensor.contact");
+    await row("Entry sensor · A Contact").getByLabel("Share open or closed").check();
+    await review.click();
+    await id("apply").click();
+    await expect(button("Stop sharing")).toBeVisible();
+    await control({ expireConfig: true });
+    await reopen();
+    await expect(id("portal-help")).toContainText("Waiting for the portal configuration");
+    await review.click();
+    await expect(id("shared")).toContainText("Open or closed");
+    await expect(id("shared")).toContainText("Portal configuration is unavailable");
+    await expect(id("apply")).toHaveText("Save locally and share when authorized");
+    await id("apply").click();
+    await expect(id("preview")).toBeHidden();
+    await expect(row("binary_sensor.contact").getByLabel("Share open or closed")).toBeChecked();
+});
+
+pickerTest("battery-only review and long entity names fit narrow ingress panels",
+  async ({ page, id, button, review, reopen, control, addEntity }) => {
+    await page.setViewportSize({ width: 320, height: 700 });
+    const fits = async () => assert.ok(await page.evaluate(() =>
+      document.documentElement.scrollWidth <= window.innerWidth));
+    await expect(id("batteries")).not.toBeChecked();
+    await id("failures").uncheck();
+    await id("batteries").check();
+    await expect(id("threshold")).toHaveValue("20");
+    await control({ alerts: true });
+    await review.click();
+    await expect(id("shared")).toContainText("Entry sensor");
+    await expect(id("shared")).toContainText("12%");
+    await expect(id("shared")).not.toContainText("Room 5");
+    await fits();
+    await id("threshold").fill("12");
+    await expect(id("preview")).toBeHidden();
+    await review.click();
+    await expect(id("shared")).toContainText("flagged low) · 0");
+    await expect(id("shared")).not.toContainText("Entry sensor");
+    await id("apply").click();
+    await expect(button("Stop sharing")).toBeVisible();
+    await reopen();
+    await expect(id("batteries")).toBeChecked();
+    await expect(id("threshold")).toHaveValue("12");
+    await control({ name: "Bedroom".repeat(32) });
+    await button("Find an entity").click();
+    await addEntity("sensor.battery");
+    await expect(id("entities")).toContainText("Bedroom");
+    await fits();
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await fits();
+  });

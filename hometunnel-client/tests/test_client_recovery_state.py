@@ -167,6 +167,22 @@ os.replace = _orig_os_replace  # type: ignore[assignment]
 
 
 class ClientRecoveryStateTests(unittest.TestCase):
+    def test_daemon_timeout_clears_only_after_live_connection(self):
+        timeout = "netbird_daemon_failed:daemon_ready_timeout"
+        for connected, error, expected in ((True, timeout, None), (False, timeout, timeout),
+                                           (True, "binding_missing", "binding_missing")):
+            status = {"connected": connected}
+            state = {"agent_running": True, "netbird": status, "last_error": error,
+                     "heartbeat_error": "heartbeat_auth_failed", "route": {"last_error": "route_error"}}
+            with patch.object(hometunnel_app, "default_state", return_value={}), \
+                    patch.object(hometunnel_app, "read_json_file", return_value=state), \
+                    patch.object(hometunnel_app, "write_json_file") as save:
+                updated = hometunnel_app.persist_netbird_agent_status(status)
+                self.assertEqual(updated["last_error"], expected)
+                self.assertEqual(updated["heartbeat_error"], "heartbeat_auth_failed")
+                self.assertEqual(updated["route"]["last_error"], "route_error")
+                self.assertEqual(save.call_count, int(expected is None))
+
     def test_status_view_keeps_enrollment_without_setup_key(self) -> None:
         state = {
             "paired": False,

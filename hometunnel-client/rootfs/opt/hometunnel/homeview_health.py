@@ -5,13 +5,15 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import hmac
 import json
+import math
+import unicodedata
 import re
 
 from homeview_catalog import (
-    CORE_STATES, DEVICE_REGISTRY, ENTITY_REGISTRY, CatalogError, core_lists, registry_entries,
+    CORE_STATES, DEVICE_REGISTRY, ENTITY_REGISTRY, CatalogError, core_lists, entity_kind, registry_entries,
 )
 from homeview_checks import SUPERVISOR, RequestFailure, parse_time, request_json, stamp
-from homeview_config import ENTITY, POLICY, Settings, is_id
+from homeview_config import ENTITY, POLICY, Settings, contains_network_address, is_id
 
 VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){1,2}(?:\.?(?:[ab]|rc|dev)[0-9]{1,8})?")
 BACKUP_KEYS = {
@@ -25,6 +27,10 @@ BACKUP_KEYS = {
 def supports_health(config):
     return bool(config and config["schemaVersion"] == 2
                 and type(config.get("homeHealthVersion")) is int and config["homeHealthVersion"] == 1)
+
+
+def supports_batteries(config):
+    return supports_health(config) and type(config.get("lowBatteryVersion")) is int and config["lowBatteryVersion"] == 1
 
 
 def os_summary(data):
@@ -87,19 +93,33 @@ def backup_summary(signals):
             "lastJobAt": stamp(job) if job else None, "status": status}
 
 
-def device_labels(identity, devices, monitors, *, only=None):
+def safe_device_label(identity, device, label):
+    if Settings.label_errors(identity, [{"deviceId": device, "label": label}]):
+        return False
+    visible = unicodedata.normalize("NFKC", label).replace("\u200d", "").replace("。", ".").replace("｡", ".")
+    return (bool(visible.strip()) and not contains_network_address(visible.replace("_", " "))
+            and not any(unicodedata.category(c) in {"Cf", "Cs", "Zl", "Zp"} for c in visible)
+            and not re.search(r"\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b|\b[0-9a-f]{32}\b|"
+                              r"\b[a-z][a-z0-9_]*\.[a-z0-9_]+\b(?!\.\d)|\b[a-z][a-z0-9_-]*:[0-9]{1,5}\b|"
+                              r"\b(?:traceback|errno\s+\d|[a-z0-9_]+(?:exception|error)\b|error\s*[:(]|exception\b|stack trace)",
+                              visible, re.ASCII | re.IGNORECASE))
+
+
+def eligible_devices(devices):
+    return {row["id"]: row for row in devices if isinstance(row, dict) and is_id(row.get("id"))
+            and row.get("disabled_by") is None and row.get("entry_type") != "service"}
+
+
+def device_labels(identity, devices, monitors, *, only):
     """Bind approval to this pairing, device and exact name, even across restarts."""
     selected = {m.device_id: m.label for m in monitors if m.device_id}
     result = {}
-    for row in devices:
-        if not isinstance(row, dict) or row.get("disabled_by") is not None or row.get("entry_type") == "service":
-            continue
-        device = row.get("id")
-        if not is_id(device) or (only is not None and device not in only):
+    for device in only:
+        row = devices.get(device)
+        if not row:
             continue
         label = selected.get(device) or row.get("name_by_user") or row.get("name")
-        if (Settings.label_errors(identity, [{"deviceId": device, "label": label}])
-                or re.search(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b|\b[0-9a-f]{32}\b", label)):
+        if not safe_device_label(identity, device, label):
             label = None
         key = json.dumps(["homeview-failure", identity.scope, device]).encode()
         code = hmac.digest(identity.token.encode(), key, "sha256").hex()[:32]
@@ -108,19 +128,29 @@ def device_labels(identity, devices, monitors, *, only=None):
     return result
 
 
-def preview_labels(identity, devices, monitors):
-    labels = device_labels(identity, devices, monitors)
-    approvals = tuple(sorted(approval for _, label, approval in labels.values() if label))
-    names = sorted(({"code": code[:8], "label": label} for code, label, _ in labels.values()),
-                   key=lambda row: (row["label"] or "", row["code"]))
-    return approvals, names
+def battery_signal(entity, attrs, value):
+    kind = entity_kind(entity, attrs)
+    if kind == "battery_binary" and value in ("on", "off"):
+        return value == "on", None
+    if kind == "battery_percent":
+        try:
+            percent = float(value)
+        except (ValueError, OverflowError):
+            return None
+        if math.isfinite(percent) and 0 <= percent <= 100:
+            return False, percent
 
 
-def failure_summary(identity, selection, devices, registry, states):
-    """Use explicit failure signals or loss of all usable device entities."""
+def device_snapshot(identity, monitors, sharing, devices, registry, states, *, review=False):
+    """One local scan for both paths. Only a review may approve new names."""
+    devices = eligible_devices(devices)
+    lows = {}
+    battery_read = False
     signals = {}
     entries = registry_entries(registry)
     for device, entity in entries.values():
+        if device not in devices:
+            continue
         row = states.get(entity)
         if not row:
             continue
@@ -131,6 +161,18 @@ def failure_summary(identity, selection, devices, registry, states):
         cls = attrs.get("device_class") if isinstance(attrs, dict) else None
         if isinstance(attrs, dict) and attrs.get("restored") is True:
             continue
+        if sharing.batteries:
+            signal = battery_signal(entity, attrs, value)
+            if signal is not None:
+                battery_read = True
+                low, percent = signal
+                if low:
+                    lows.setdefault(device, None)
+                elif percent is not None and percent < sharing.threshold:
+                    prior = lows.get(device)
+                    lows[device] = percent if prior is None else min(percent, prior)
+        if not sharing.failures:
+            continue
         seen = signals.setdefault(device, set())
         if entity.startswith("binary_sensor."):
             if cls == "connectivity" and value == "off":
@@ -140,8 +182,6 @@ def failure_summary(identity, selection, devices, registry, states):
         if entity.split(".", 1)[0] not in ("button", "event", "update"):
             seen.add("unavailable" if value == "unavailable" else "available")
 
-    if entries and not any(signals.values()):
-        return {"status": "unknown", "total": None, "items": []}
     reasons = {}
     for device, seen in signals.items():
         if "disconnected" in seen:
@@ -151,16 +191,34 @@ def failure_summary(identity, selection, devices, registry, states):
         elif seen == {"unavailable"}:
             reasons[device] = "unavailable"
 
-    approved = set(selection.health.approvals)
-    items = []
-    labels = device_labels(identity, devices, selection.monitors, only=reasons)
-    for device, (code, label, approval) in labels.items():
-        item = {"id": code, "reason": reasons[device]}
-        if label and approval in approved:
-            item["label"] = label
-        items.append(item)
-    items.sort(key=lambda item: item["id"])
-    return {"status": "complete", "total": len(items), "items": items}
+    labels = device_labels(identity, devices, monitors, only=reasons.keys() | lows.keys())
+    approved = set(sharing.approvals)
+    if review:
+        approved = {approval for _, label, approval in labels.values() if label}
+
+    def summary(affected, known, key):
+        if not known:
+            return {"status": "unknown", "total": None, "items": []}
+        items = []
+        for device, value in affected.items():
+            code, label, approval = labels[device]
+            item = {"id": code[:8] if review else code}
+            if value is not None:
+                item[key] = value
+            if label and approval in approved:
+                item["label"] = label
+            items.append(item)
+        items.sort(key=lambda item: item["id"])
+        return {"status": "complete", "total": len(items), "items": items}
+
+    result = {}
+    if sharing.failures:
+        result["failedDevices"] = summary(reasons, not devices or any(signals.values()), "reason")
+    if sharing.batteries:
+        result["lowBatteries"] = summary(lows, battery_read, "batteryPercent")
+    if review:
+        result["scanned"] = len(devices)
+    return result, tuple(sorted(approved)) if review else ()
 
 
 def index_states(rows):
@@ -177,6 +235,7 @@ async def collect_health(collector, identity, selection, allowed):
         "backup": backup_summary({}) if sharing.system else None,
         "haos": os_summary({}) if sharing.system else None,
         "failedDevices": {"status": "unknown", "total": None, "items": []} if sharing.failures else None,
+        **({"lowBatteries": {"status": "unknown", "total": None, "items": []}} if sharing.batteries else {}),
     }
     token = collector.read_token()
     if not token or not allowed():
@@ -202,14 +261,15 @@ async def collect_health(collector, identity, selection, allowed):
 
     async def read_core():
         states = None
-        if sharing.failures:
+        if sharing.failures or sharing.batteries:
             try:
                 devices, registry, rows = await core_lists((DEVICE_REGISTRY, ENTITY_REGISTRY, CORE_STATES), token)
                 if not allowed():
                     return
                 states = index_states(rows)
                 if not devices or (registry and states):
-                    result["failedDevices"] = failure_summary(identity, selection, devices, registry, states)
+                    snapshot, _ = device_snapshot(identity, selection.monitors, sharing, devices, registry, states)
+                    result.update(snapshot)
             except CatalogError as exc:
                 # A large state list need not prevent reading the four backup signals.
                 if str(exc) != "inventory_too_large":
